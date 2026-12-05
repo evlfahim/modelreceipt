@@ -71,6 +71,17 @@ node dist/src/cli/mr.js price check                      # offline health check 
 
 `mr price check` flags, fully offline: `stale_entry` (effective_until passed), `not_yet_effective`, `stale_table` (updated_at older than `--stale-days`, default 90) and `missing_entry` for provider/model pairs seen in the ledger but absent from the table. Exit 0 when healthy, 2 when issues are found.
 
+## Cost engine
+
+`src/core/cost.ts` turns a token split into USD from a pricing entry, with deterministic currency rounding (default 6 decimal places, half-away-from-zero with float-noise stripping) and price-table version stamping:
+
+- `computeCost(tokens, pricing, { decimals? })` → per-component `CostBreakdown` (`fresh_input`, `cache_read_input`, `cache_write_input`, `reasoning`, `output`, `total_usd`). Cache read/write are multipliers on the input price; reasoning is billed at `reasoning_per_mtok` when set, else at the output rate. The total is the rounded sum of the rounded components, so the breakdown always adds up exactly.
+- `computeCostForModel(table, provider, model, tokens, { on?, decimals? })` → `StampedCost` with `price_table_version` and an `effective` flag for the given date.
+- `stampReceiptCost(receipt, table)` → new receipt object with `cost_usd` and `price_table_version` recomputed from its tokens (priced on `actual_model`, so a silent switch is priced at what you actually got). Never mutates the input.
+- `roundUsd`, `formatUsd`, `formatCostBreakdown` for rounding and "why it cost this" rendering.
+
+Errors are `CostEngineError` with stable codes: `unknown_model`, `invalid_tokens`, `invalid_pricing`, `invalid_options`. Unit tests check published Anthropic (Sonnet 4.5 $3/$15, cache read 0.1x, cache write 1.25x; Opus 4.1 $15/$75; Haiku 3.5 $0.80/$4) and OpenAI (GPT-5 $1.25/$10, GPT-4.1 $2/$8 with cached input at 0.25x, o3 $2/$8) pricing examples.
+
 ## Layout
 
 ```

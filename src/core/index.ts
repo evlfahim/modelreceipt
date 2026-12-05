@@ -78,3 +78,16 @@ export type {
 } from "./pricing.js";
 
 export { DEFAULT_PRICING_TABLE } from "./pricing-data.js";
+
+export {
+  CostEngineError,
+  USD_DECIMALS,
+  computeCost,
+  computeCostForModel,
+  formatCostBreakdown,
+  formatUsd,
+  roundUsd,
+  stampReceiptCost,
+} from "./cost.js";
+
+export type { CostBreakdown, CostErrorCode, CostOptions, StampedCost } from "./cost.js";
