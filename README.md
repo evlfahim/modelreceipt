@@ -263,6 +263,32 @@ The task file may be plain text or JSON (`{ "name": "haiku", "task": "..." }`); 
 
 The core API is headless: `parseTaskFile`, `mockProvider`, `runBench`, `paretoFrontier`, `pickWinner`, `formatScorecard` and `stringifyScorecard` are exported from `modelreceipt-core`. Providers are injectable (`BenchProvider`), so real keys can be wired in later without touching the harness.
 
+## Dashboard: `mr report`
+
+`mr report --html out/receipts.html` generates ONE self-contained HTML file from the ledger: no server, no uploads, no external assets — open it straight from `file://`.
+
+```bash
+# From a ledger (plus any bench scorecards saved with `mr bench --out`)
+node dist/src/cli/mr.js bench --task task.txt --models gpt-5,gpt-5-mini --out score.json
+node dist/src/cli/mr.js report --html out/receipts.html --scorecard score.json
+
+# Open it (no server needed)
+xdg-open out/receipts.html   # or: file:///abs/path/out/receipts.html
+```
+
+What the dashboard carries:
+
+- **date / model / agent filters** — dropdowns that recompute the summary cards, receipts table, silent-switch list and explanations live, entirely client-side
+- **derived metrics** — total cost, $ per accepted change, $ per passing test, tokens per diff line, success/failure counts, silent-switch count
+- **receipts table** — one row per receipt with the cache-split token total, cost, latency, outcome (exit code), per-receipt $/change, $/test and tok/line, plus notes (accepted, retries, fallbacks, test counts)
+- **silent-switch list** — every receipt where `requested_model != actual_model`, with the plain-language "why it cost this" line
+- **bench leaderboard** — embedded scorecards with PARETO / WINNER badges and the winner line
+- **"why it cost this"** — the same explanations `mr why` prints (silent switch, retries, fallbacks, cache rewrite after idle gap)
+
+Flags: `--html <path>` (required; positional form `mr report out.html` also works), `--scorecard <path>` (repeatable; JSON from `mr bench --out`), plus the usual `--ledger`. A missing ledger produces an empty dashboard, not an error; corrupt/out-of-schema lines are skipped with a note (run `mr verify` for those). The file embeds its data as JSON with `<` escaped, so receipt content can never break out of the page.
+
+The core API is headless: `buildReportData(receipts, scorecards)` → a serialisable `ReportData` blob, `renderDashboardHtml(data)` → the HTML string, and `generateDashboard(options)` for both in one call — no filesystem, no DOM. `isAcceptedChange(receipt)` exposes the accepted-change rule (successful outcome + non-empty captured git diff).
+
 ## Layout
 
 ```

@@ -230,3 +230,20 @@ export type {
   BenchRow,
   BenchTask,
 } from "./bench.js";
+
+export {
+  REPORT_SCHEMA_VERSION,
+  ReportError,
+  buildReportData,
+  generateDashboard,
+  isAcceptedChange,
+  renderDashboardHtml,
+} from "./report.js";
+
+export type {
+  ReportData,
+  ReportOptions,
+  ReportReceiptRow,
+  ReportSummary,
+  SilentSwitchEntry,
+} from "./report.js";

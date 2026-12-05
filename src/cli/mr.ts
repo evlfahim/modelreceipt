@@ -10,10 +10,11 @@
  *   mr emit [--agent <name>]           normalise JSON payloads from stdin into receipts
  *   mr proxy --port <n> [--upstream]   local OpenAI-compatible recording proxy
  *
- * Remaining subcommands (run, bench, report, doctor) land in later steps.
+ * Remaining subcommands (report, doctor) land in later steps.
  */
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { coreIdentity } from "../core/index.js";
@@ -55,6 +56,8 @@ import {
   runBench,
   stringifyScorecard,
 } from "../core/bench.js";
+import type { BenchResult } from "../core/bench.js";
+import { generateDashboard, ReportError } from "../core/report.js";
 import { ADAPTERS, detectAdapter } from "../adapters/index.js";
 import type { ReceiptDraft } from "../adapters/index.js";
 
@@ -125,6 +128,10 @@ interface ParsedArgs {
   benchJson: boolean;
   /** For `mr bench`: write the scorecard JSON to this path. */
   benchOut: string | undefined;
+  /** For `mr report`: output path for the self-contained HTML dashboard. */
+  reportHtml: string | undefined;
+  /** For `mr report`: bench scorecard JSON files to embed. */
+  reportScorecards: string[];
   help: boolean;
 }
 
@@ -164,6 +171,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
   const benchModels: string[] = [];
   let benchJson = false;
   let benchOut: string | undefined;
+  let reportHtml: string | undefined;
+  const reportScorecards: string[] = [];
 
   const takeValue = (flag: string, i: number): { value: string; next: number } => {
     const value = argv[i + 1];
@@ -418,6 +427,18 @@ export function parseArgs(argv: string[]): ParsedArgs {
       i = next;
     } else if (arg.startsWith("--out=")) {
       benchOut = arg.slice("--out=".length);
+    } else if (arg === "--html") {
+      const { value, next } = takeValue("--html", i);
+      reportHtml = value;
+      i = next;
+    } else if (arg.startsWith("--html=")) {
+      reportHtml = arg.slice("--html=".length);
+    } else if (arg === "--scorecard") {
+      const { value, next } = takeValue("--scorecard", i);
+      reportScorecards.push(value);
+      i = next;
+    } else if (arg.startsWith("--scorecard=")) {
+      reportScorecards.push(arg.slice("--scorecard=".length));
     } else if (arg === "--check") {
       // `--check` is the `mr cap` subcommand in flag form; it also works as
       // the positional `mr cap check`.
@@ -440,6 +461,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
       } else if (command === "bench" && subcommand === undefined) {
         // Tolerate `mr bench <task-file>` positional form.
         benchTask ??= arg;
+      } else if (command === "report" && reportHtml === undefined) {
+        // Tolerate `mr report <out.html>` positional form.
+        reportHtml = arg;
       } else if (command === "run" && runCommand === undefined) {
         // Tolerate `mr run <cmd> ...` without the `--` separator.
         runCommand = argv.slice(i).join(" ");
@@ -447,7 +471,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
       }
     }
   }
-  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, emitAgent, proxyPort, proxyUpstream, runCommand, runTests, runModel, idleGapMs, configPath, capProjected, capRunId, capSession, capModel, capProvider, capFreshInput, capOutput, capCacheRead, capCacheWrite, capReasoning, capEstimateOnly, benchTask, benchModels, benchJson, benchOut, help } as ParsedArgs;
+  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, emitAgent, proxyPort, proxyUpstream, runCommand, runTests, runModel, idleGapMs, configPath, capProjected, capRunId, capSession, capModel, capProvider, capFreshInput, capOutput, capCacheRead, capCacheWrite, capReasoning, capEstimateOnly, benchTask, benchModels, benchJson, benchOut, reportHtml, reportScorecards, help } as ParsedArgs;
 }
 
 function usage(): string {
@@ -465,6 +489,7 @@ function usage(): string {
     "  why [--ledger <path>]             Explain 'why it cost this' per receipt",
     "  cap [--check] [options]           Show/set budget caps; --check pre-flights a run",
     "  bench --task <f> --models a,b,c   Run one task across a model matrix (mock by default)",
+    "  report --html <out.html>          Generate the self-contained HTML dashboard",
     "",
     "Options:",
     "  --table <path>                    Pricing table (default: .modelreceipt/providers.json, else bundled)",
@@ -496,10 +521,12 @@ function usage(): string {
     "  --models a,b,c                    Model matrix for `bench` (comma-separated)",
     "  --json                            Print the bench scorecard as JSON",
     "  --out <path>                      Write the bench scorecard JSON to a file",
+    "  --html <path>                     Output path for `report` (self-contained HTML)",
+    "  --scorecard <path>                Bench scorecard JSON to embed in `report` (repeatable)",
     "  --version, -v                     Print package identity",
     "  --help, -h                        Print this help",
     "",
-    "More commands (report, doctor) land in later steps.",
+    "More commands (doctor) land in later steps.",
   ].join("\n");
 }
 
@@ -1132,6 +1159,97 @@ async function runBenchCommand(parsed: ParsedArgs): Promise<number> {
   return 0;
 }
 
+async function runReport(parsed: ParsedArgs): Promise<number> {
+  if (parsed.reportHtml === undefined) {
+    console.error("mr report: missing output. Try: mr report --html out/receipts.html [--scorecard score.json]");
+    return 1;
+  }
+
+  // --- read the ledger (a missing ledger is an empty dashboard, not an error) ---
+  let receipts: Receipt[] = [];
+  let skipped = 0;
+  if (existsSync(parsed.ledgerPath)) {
+    let lines;
+    try {
+      lines = await readLedger(parsed.ledgerPath);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      return 1;
+    }
+    for (const line of lines) {
+      if (line.status === "valid" && line.receipt !== undefined) {
+        receipts.push(line.receipt);
+      } else {
+        skipped += 1;
+      }
+    }
+  } else {
+    console.log(`mr report: no ledger at ${parsed.ledgerPath} (empty dashboard)`);
+  }
+
+  // --- read bench scorecards ---
+  const scorecards: BenchResult[] = [];
+  for (const path of parsed.reportScorecards) {
+    let text: string;
+    try {
+      text = await readFile(path, "utf8");
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const message =
+        code === "ENOENT" ? `scorecard not found: ${path}` : `cannot read ${path}: ${err instanceof Error ? err.message : String(err)}`;
+      console.error(`mr report: ${message}`);
+      return 1;
+    }
+    try {
+      const value: unknown = JSON.parse(text);
+      if (
+        typeof value !== "object" ||
+        value === null ||
+        !Array.isArray((value as Record<string, unknown>)["rows"])
+      ) {
+        throw new Error("not a bench scorecard (missing \"rows\")");
+      }
+      scorecards.push(value as BenchResult);
+    } catch (err) {
+      console.error(`mr report: invalid scorecard ${path}: ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
+  }
+
+  // --- render and write ---
+  let html: string;
+  try {
+    html = generateDashboard({
+      receipts,
+      scorecards,
+      skippedLines: skipped,
+    });
+  } catch (err) {
+    if (err instanceof ReportError) {
+      console.error(`mr report: [${err.code}] ${err.message}`);
+    } else {
+      console.error(err instanceof Error ? err.message : String(err));
+    }
+    return 1;
+  }
+
+  try {
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const { dirname } = await import("node:path");
+    await mkdir(dirname(parsed.reportHtml), { recursive: true });
+    await writeFile(parsed.reportHtml, html, "utf8");
+  } catch (err) {
+    console.error(`mr report: cannot write ${parsed.reportHtml}: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+
+  console.log(`mr report: wrote ${parsed.reportHtml}`);
+  console.log(`  receipts: ${receipts.length} embedded${skipped > 0 ? `, ${skipped} corrupt/out-of-schema line(s) skipped (run \`mr verify\`)` : ""}`);
+  console.log(`  scorecards: ${scorecards.length} embedded`);
+  console.log(`  open it with: file://${resolve(parsed.reportHtml)}`);
+  return 0;
+}
+
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
 
@@ -1178,6 +1296,8 @@ async function main(): Promise<number> {
       return runCap(parsed);
     case "bench":
       return runBenchCommand(parsed);
+    case "report":
+      return runReport(parsed);
     case "why":
       return runWhy(parsed);
     default:
