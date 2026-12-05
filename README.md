@@ -205,6 +205,45 @@ The heuristics:
 
 The idle-gap threshold defaults to 5 minutes (`DEFAULT_IDLE_GAP_MS`); override it with `--idle-gap <ms>`. Corrupt/out-of-schema lines are skipped with a note (run `mr verify` for those). The core API is headless: `explainReceipt`, `explainLedger`, `detectSilentSwitch`, `detectRetries`, `detectFallbacks`, `detectCacheRewriteAfterIdleGap` and `formatExplanations` are exported from `modelreceipt-core` and take receipts in, explanations out — no filesystem, no clock.
 
+## Budget guard: `mr cap`
+
+Three enforcement points, all driven by one config file (`.modelreceipt/budget.json` by convention; the core never assumes a path):
+
+1. **Pre-flight estimate** — price a planned token split for a model against the local pricing table before the run starts.
+2. **Caps** — per-run / per-session / per-project hard caps in USD. Session scope = receipts sharing a `run_id` prefix; project scope = the whole ledger.
+3. **Hard stop** — when a cap would be exceeded, `mr cap --check` exits 2 and appends an evidence receipt (agent `mr-budget`, outcome `aborted`, `policy.budget_cap_usd` = tightest breached cap, plus `halt_reason` and per-cap `breaches` detail) so the halt is auditable like everything else.
+
+```bash
+# Show the caps (writes a defaults file if none exists yet)
+node dist/src/cli/mr.js cap
+
+# Pre-flight: explicit projected cost
+node dist/src/cli/mr.js cap --check --projected 0.5 --run-id sess-1
+
+# Pre-flight: estimate from a planned token split instead
+node dist/src/cli/mr.js cap --check --cap-model gpt-5 \
+  --fresh-input 100000 --output-tokens 50000 --estimate-only
+```
+
+```
+mr cap --check: .modelreceipt/budget.json
+budget: caps — per-run $2.00, per-session $5.00, per-project $10.00
+  spend: run $4.20, session $4.20, project $4.20 (1 receipt(s))
+  projected: $2.00
+  HALT: cap(s) exceeded —
+    [per_run] per-run cap of $2.00 would be exceeded: $4.20 already spent + $2.00 projected = $6.20.
+  evidence receipt: f52ad946-... (append to the ledger to record the halt)
+  halt recorded: evidence receipt appended to .modelreceipt/receipts.jsonl
+```
+
+Config file (`version`, `per_run_usd`, `per_session_usd`, `per_project_usd`, `notes`; `null`/absent = uncapped):
+
+```json
+{ "version": 1, "per_run_usd": 2, "per_session_usd": 5, "per_project_usd": 10, "notes": "team guard" }
+```
+
+Exit codes: 0 = within all caps, 1 = bad config / unpriced model, 2 = cap breach (halt). `--estimate-only` prints the estimate and decision without ever writing. The core API is headless: `parseBudgetConfig`, `validateBudgetConfig`, `estimateRunCost`, `sumSpend`, `checkBudget` and `formatBudgetDecision` are exported from `modelreceipt-core` — config in, decisions out, no fs, no clock.
+
 ## Layout
 
 ```

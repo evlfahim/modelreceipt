@@ -375,6 +375,11 @@ export function parseArgs(argv: string[]): ParsedArgs {
       capReasoning = n;
     } else if (arg === "--estimate-only") {
       capEstimateOnly = true;
+    } else if (arg === "--check") {
+      // `--check` is the `mr cap` subcommand in flag form; it also works as
+      // the positional `mr cap check`.
+      if (command === undefined) command = "cap";
+      if (command === "cap" && subcommand === undefined) subcommand = "check";
     } else if (arg === "--") {
       // Everything after `--` is the wrapped command for `mr run`.
       const rest = argv.slice(i + 1).filter((a) => a !== undefined);
@@ -808,17 +813,36 @@ async function runRun(parsed: ParsedArgs): Promise<number> {
   return outcome.exit_code ?? 1;
 }
 
-/** Loads the budget config: explicit --config path, else the default file, else defaults. */
-async function resolveBudgetConfig(configPath: string | undefined): Promise<{ config: BudgetConfig; path: string; exists: boolean }> {
+/**
+ * Loads the budget config.
+ *
+ * - Explicit --config path that exists: parse it (invalid JSON/schema throws).
+ * - Explicit --config path that is missing:
+ *     - show mode (`mr cap`): write the defaults there so the user has a
+ *       file to edit.
+ *     - check mode (`mr cap --check`): error — a pre-flight never writes.
+ * - No --config: use the default file if present, else in-memory defaults.
+ */
+async function resolveBudgetConfig(
+  configPath: string | undefined,
+  options: { allowWrite: boolean },
+): Promise<{ config: BudgetConfig; path: string; exists: boolean; wrote: boolean }> {
   const path = configPath ?? DEFAULT_BUDGET_CONFIG_PATH;
   if (existsSync(path)) {
     const text = await readFile(path, "utf8");
-    return { config: parseBudgetConfig(text), path, exists: true };
+    return { config: parseBudgetConfig(text), path, exists: true, wrote: false };
   }
   if (configPath !== undefined) {
-    throw new Error(`mr cap: budget config not found at ${path}`);
+    if (!options.allowWrite) {
+      throw new Error(`mr cap: budget config not found at ${path}`);
+    }
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const { dirname } = await import("node:path");
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, stringifyBudgetConfig(DEFAULT_BUDGET_CONFIG), "utf8");
+    return { config: DEFAULT_BUDGET_CONFIG, path, exists: true, wrote: true };
   }
-  return { config: DEFAULT_BUDGET_CONFIG, path, exists: false };
+  return { config: DEFAULT_BUDGET_CONFIG, path, exists: false, wrote: false };
 }
 
 /** Reads valid ledger receipts, tolerating a missing ledger. */
@@ -833,23 +857,19 @@ async function validReceipts(ledgerPath: string): Promise<Receipt[]> {
 }
 
 async function runCap(parsed: ParsedArgs): Promise<number> {
-  let resolved: { config: BudgetConfig; path: string; exists: boolean };
+  const isCheck = parsed.subcommand === "check";
+  let resolved: { config: BudgetConfig; path: string; exists: boolean; wrote: boolean };
   try {
-    resolved = await resolveBudgetConfig(parsed.configPath);
+    resolved = await resolveBudgetConfig(parsed.configPath, { allowWrite: !isCheck });
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     return 1;
   }
-  const { config, path, exists } = resolved;
+  const { config, path, exists, wrote } = resolved;
 
   // `mr cap` with no --check: show (or write) the config.
-  if (parsed.subcommand !== "check") {
-    if (!exists) {
-      // No config yet: write the default so the user has something to edit.
-      const { mkdir, writeFile } = await import("node:fs/promises");
-      const { dirname } = await import("node:path");
-      await mkdir(dirname(path), { recursive: true });
-      await writeFile(path, stringifyBudgetConfig(DEFAULT_BUDGET_CONFIG), "utf8");
+  if (!isCheck) {
+    if (!exists || wrote) {
       console.log(`mr cap: no config at ${path}; wrote defaults (all caps uncapped)`);
     }
     console.log(`mr cap: ${path}`);

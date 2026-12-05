@@ -111,11 +111,14 @@ describe("mr cap (end-to-end)", () => {
     expect(res.stdout).toContain("notes:       team");
   });
 
-  it("errors on a missing explicit config path", async () => {
+  it("errors on a missing explicit config path during --check (never writes)", async () => {
     const cwd = await setup();
-    const res = runCli(["cap", "--config", join(dir, "nope.json"), "--ledger", ledgerPath], cwd);
+    const res = runCli(["cap", "--check", "--config", join(dir, "nope.json"), "--ledger", ledgerPath], cwd);
     expect(res.status).toBe(1);
     expect(res.stderr).toContain("not found");
+    // The check must not have created the file.
+    const { existsSync } = await import("node:fs");
+    expect(existsSync(join(dir, "nope.json"))).toBe(false);
   });
 
   it("pre-flight allows a run within caps (exit 0)", async () => {
