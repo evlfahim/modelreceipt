@@ -1,9 +1,9 @@
 /**
  * modelreceipt-core entry point.
  *
- * The ledger, pricing, cost engine, adapters, outcome capture and bench
- * land in later steps. This module currently exposes the receipt schema and
- * its hand-rolled validator.
+ * The pricing table, cost engine, adapters, outcome capture and bench land
+ * in later steps. This module currently exposes the receipt schema, its
+ * hand-rolled validator and the append-only JSONL ledger.
  */
 
 export const PACKAGE_NAME = "modelreceipt-core";
@@ -38,3 +38,16 @@ export type {
   ValidationIssue,
   ValidationResult,
 } from "./schema.js";
+
+export {
+  LedgerAppendError,
+  appendReceipt,
+  appendReceipts,
+  formatVerifyReport,
+  parseLedgerContent,
+  readLedger,
+  stampSchemaVersion,
+  verifyLedger,
+} from "./ledger.js";
+
+export type { LedgerLine, LineStatus, VerifyReport } from "./ledger.js";

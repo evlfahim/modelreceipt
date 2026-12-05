@@ -2,11 +2,7 @@
 
 Local-first ledger that stamps one verifiable receipt per AI run — provider, model actually used, cache-split tokens, cost, latency, and a bound outcome (exit code, tests, git diff) — so model choice becomes auditable, comparable and defensible instead of buried in chat logs.
 
-## Status
 
-Step 2 of the build plan: receipt schema with a hand-rolled validator and golden-fixture tests (on top of the Step 1 scaffold).
-
-## Receipt schema (v1)
 
 Defined in `src/core/schema.ts`, exported from `modelreceipt-core`:
 
