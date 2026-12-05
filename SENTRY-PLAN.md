@@ -45,5 +45,5 @@ Core ships as a headless npm package `modelreceipt-core` (ledger, pricing, cost 
 - [x] 10. Implement the budget guard: pre-flight cost estimate, per-run / per-session / per-project caps in a config file, and a hard stop that writes an evidence receipt explaining the halt
 - [x] 11. Build `mr bench --task <file> --models a,b,c` to run the same task hash across a model matrix (mock provider by default, real keys optional) and emit a scorecard plus cost/latency/outcome Pareto frontier
 - [x] 12. Generate the dashboard: `mr report --html out/receipts.html` producing one self-contained file with date/model/agent filters, cost-per-accepted-change, silent-switch list and the bench leaderboard; verify it opens with `file://`
-- [ ] 13. Add the privacy layer: prompt hashing by default, `--no-store-prompts`, allowlist redaction, and `mr doctor` that asserts no outbound network calls were made during ingest or report
+- [x] 13. Add the privacy layer: prompt hashing by default, `--no-store-prompts`, allowlist redaction, and `mr doctor` that asserts no outbound network calls were made during ingest or report
 - [ ] 14. Write the README: install, quickstart, adapter table, receipt schema, pricing override, bench usage, and a 'Turn it into a plugin' section documenting the headless core API and the VS Code extension wiring

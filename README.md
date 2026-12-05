@@ -289,6 +289,26 @@ Flags: `--html <path>` (required; positional form `mr report out.html` also work
 
 The core API is headless: `buildReportData(receipts, scorecards)` → a serialisable `ReportData` blob, `renderDashboardHtml(data)` → the HTML string, and `generateDashboard(options)` for both in one call — no filesystem, no DOM. `isAcceptedChange(receipt)` exposes the accepted-change rule (successful outcome + non-empty captured git diff).
 
+## Privacy: hashing, redaction and `mr doctor`
+
+Privacy by default, three guarantees:
+
+1. **Prompt hashing** — prompt text is never stored. Every ingest path (adapters, `mr emit`) hashes the prompt with sha256 into `prompt_hash` and drops the text. `--no-store-prompts` makes the default explicit and stamps `policy.store_prompts = false`; `--store-prompts` is the opt-in that stamps `true` (the two flags are mutually exclusive).
+2. **Allowlist redaction** — free-text fields (currently `outcome.tests.command`) are checked against an allowlist: text matching a rule survives, everything else becomes `[redacted]` (the replacement never echoes the original). Without `--redact-allowlist <path>` a built-in default applies (bare `npm`/`pnpm`/`yarn`/`vitest`/`jest`/`node`/`python` test commands and `git` plumbing only — URLs, absolute paths and arbitrary shell are redacted). The allowlist file is a JSON array of `{name, pattern}` objects.
+3. **No outbound network** — `mr doctor` installs a guard around the process-wide `fetch` / `http` / `https` entry points, runs an ingest + report cycle under it, and asserts zero outbound calls were made. It also scans the ledger for raw prompt text (`prompt`, `prompt_text`, `promptText`, `messages` fields, or unparseable lines). Exit code 0 when all checks pass, 2 when any fails.
+
+```bash
+node dist/src/cli/mr.js ingest session.jsonl --no-store-prompts
+node dist/src/cli/mr.js emit --redact-allowlist allowlist.json < payload.json
+node dist/src/cli/mr.js doctor --ledger .modelreceipt/receipts.jsonl
+# mr doctor:
+#   PASS  no_outbound_network: 0 outbound network calls during ingest/report
+#   PASS  no_prompt_text_in_ledger: 12 ledger line(s), 0 prompt-text leaks
+#   OK: privacy checks all passed.
+```
+
+The core API is headless: `hashPrompt(text)`, `stripPromptText(payload)`, `redactAllowlisted(text, rules)`, `redactReceipt(receipt, rules)`, `createNetworkGuard()` (install/restore/reset, records and rejects every attempt), `scanLedgerForPromptText(path)`, `runDoctor(options)` and `formatDoctorReport(report)` — all exported from `modelreceipt-core`.
+
 ## Layout
 
 ```

@@ -59,6 +59,12 @@ interface AssistantTurn {
   model: string;
   usage: Record<string, unknown>;
   requestId: string | null;
+  /**
+   * Text of the most recent user prompt seen *before* this turn. Captured
+   * during the first pass so each receipt binds the prompt that actually
+   * preceded it (hashed onto prompt_hash, never stored).
+   */
+  promptText: string | null;
 }
 
 /**
@@ -146,6 +152,9 @@ export function ingestClaudeCode(content: string, options: AdapterOptions = {}):
       model,
       usage: usageObj,
       requestId,
+      // Privacy: bind the prompt that preceded this turn, not the session's
+      // final prompt. Hashed onto prompt_hash, never stored.
+      promptText: lastPromptBySession.get(toNonEmptyString(record["sessionId"]) ?? `line-${lineNo}`) ?? null,
     });
   });
 
@@ -197,7 +206,7 @@ export function ingestClaudeCode(content: string, options: AdapterOptions = {}):
       // options.promptHash wins over the log-derived prompt text.
       prompt_hash: resolvePromptHash({
         ...(options.promptHash !== undefined ? { promptHash: options.promptHash } : {}),
-        promptText: lastPromptBySession.get(turn.sessionId) ?? null,
+        promptText: turn.promptText,
       }),
       git_sha: null,
     };

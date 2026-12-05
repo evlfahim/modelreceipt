@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
@@ -288,5 +289,87 @@ describe("adapter registry", () => {
 
   it("exposes all four adapters (including cursor)", () => {
     expect(ADAPTERS.map((a) => a.id)).toEqual(["claude-code", "codex-cli", "opencode", "cursor"]);
+  });
+});
+describe("adapter privacy: prompt hashing", () => {
+  const SHA256_RE = /^[0-9a-f]{64}$/;
+
+  it("claude-code hashes the most recent user line into prompt_hash", () => {
+    const content = readFixture("claude-code-session.jsonl");
+    const result = ingestClaudeCode(content, PRICING_OPTS);
+    // The fixture's first user line is "refactor the ledger writer".
+    const expected = createHash("sha256").update("refactor the ledger writer", "utf8").digest("hex");
+    expect(result.receipts[0]?.prompt_hash).toBe(expected);
+    // No receipt ever carries prompt text.
+    for (const draft of result.receipts) {
+      expect(draft).not.toHaveProperty("prompt");
+      expect(draft).not.toHaveProperty("prompt_text");
+      expect(draft).not.toHaveProperty("messages");
+    }
+  });
+
+  it("codex-cli hashes the user response_item into prompt_hash", () => {
+    const content = readFixture("codex-cli-rollout.jsonl");
+    const result = ingestCodexCli(content, PRICING_OPTS);
+    // The fixture's user message is "fix the flaky test".
+    const expected = createHash("sha256").update("fix the flaky test", "utf8").digest("hex");
+    expect(result.receipts[0]?.prompt_hash).toBe(expected);
+    for (const draft of result.receipts) {
+      expect(draft).not.toHaveProperty("prompt");
+    }
+  });
+
+  it("opencode hashes the session's user message into prompt_hash", () => {
+    const content = JSON.stringify([
+      { id: "m1", sessionID: "s1", role: "user", time: { created: 1795795200000 }, text: "ship the privacy layer" },
+      {
+        id: "m2",
+        sessionID: "s1",
+        role: "assistant",
+        providerID: "anthropic",
+        model: "claude-sonnet-4-5",
+        time: { created: 1795795260000 },
+        tokens: { input: 100, output: 50, reasoning: 0, cache: { read: 0, write: 0 } },
+      },
+    ]);
+    const result = ingestOpenCode(content, PRICING_OPTS);
+    const expected = createHash("sha256").update("ship the privacy layer", "utf8").digest("hex");
+    expect(result.receipts[0]?.prompt_hash).toBe(expected);
+    for (const draft of result.receipts) {
+      expect(draft).not.toHaveProperty("prompt");
+    }
+  });
+
+  it("opencode leaves prompt_hash null when the user message has no text", () => {
+    const result = ingestOpenCode(readFixture("opencode-session.json"), PRICING_OPTS);
+    expect(result.receipts[0]?.prompt_hash).toBeNull();
+  });
+
+  it("an explicit options.promptHash wins over log-derived text", () => {
+    const explicit = "a".repeat(64);
+    const cc = ingestClaudeCode(readFixture("claude-code-session.jsonl"), { ...PRICING_OPTS, promptHash: explicit });
+    expect(cc.receipts[0]?.prompt_hash).toBe(explicit);
+    const cx = ingestCodexCli(readFixture("codex-cli-rollout.jsonl"), { ...PRICING_OPTS, promptHash: explicit });
+    expect(cx.receipts[0]?.prompt_hash).toBe(explicit);
+    const oc = ingestOpenCode(readFixture("opencode-session.json"), { ...PRICING_OPTS, promptHash: explicit });
+    expect(oc.receipts[0]?.prompt_hash).toBe(explicit);
+  });
+
+  it("a malformed explicit promptHash falls back to hashing the log text", () => {
+    const cc = ingestClaudeCode(readFixture("claude-code-session.jsonl"), { ...PRICING_OPTS, promptHash: "not-a-hash" });
+    expect(cc.receipts[0]?.prompt_hash).toMatch(SHA256_RE);
+  });
+
+  it("prompt_hash is null when the log carries no user prompt", () => {
+    const log = [
+      JSON.stringify({
+        type: "assistant",
+        sessionId: "s1",
+        message: { model: "claude-sonnet-4-5", content: [{ type: "text", text: "hi" }], usage: { input_tokens: 10, output_tokens: 5 } },
+        timestamp: "2026-12-01T09:00:00.000Z",
+      }),
+    ].join("\n");
+    const result = ingestClaudeCode(log, PRICING_OPTS);
+    expect(result.receipts[0]?.prompt_hash).toBeNull();
   });
 });
