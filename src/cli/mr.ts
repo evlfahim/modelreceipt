@@ -6,16 +6,17 @@
  *   mr verify [--ledger <path>]        verify the JSONL receipt ledger
  *   mr price <model> [--provider <p>]  look up local pricing for a model
  *   mr price check [--table <path>]    flag stale/missing pricing entries
+ *   mr ingest <log...> [--dry-run]     normalise agent session logs into receipts
  *
- * Remaining subcommands (ingest, run, bench, report, doctor, proxy,
- * emit) land in later steps.
+ * Remaining subcommands (run, bench, report, doctor, proxy, emit) land in
+ * later steps.
  */
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
 import { coreIdentity } from "../core/index.js";
-import { formatVerifyReport, verifyLedger } from "../core/ledger.js";
+import { appendReceipts, formatVerifyReport, verifyLedger } from "../core/ledger.js";
 import { DEFAULT_PRICING_TABLE } from "../core/pricing-data.js";
 import {
   checkPricingTable,
@@ -26,6 +27,8 @@ import {
   parsePricingTable,
 } from "../core/pricing.js";
 import type { PricingTable } from "../core/pricing.js";
+import { ADAPTERS, detectAdapter } from "../adapters/index.js";
+import type { ReceiptDraft } from "../adapters/index.js";
 
 const DEFAULT_LEDGER = ".modelreceipt/receipts.jsonl";
 const DEFAULT_TABLE = ".modelreceipt/providers.json";
@@ -41,6 +44,12 @@ interface ParsedArgs {
   staleDays: number | undefined;
   /** Override "today" for check (YYYY-MM-DD); used by tests. */
   now: string | undefined;
+  /** For `mr ingest`: log file paths. */
+  paths: string[];
+  /** Force one adapter for `mr ingest` (claude-code, codex-cli, opencode). */
+  adapter: string | undefined;
+  /** Print counts without writing to the ledger. */
+  dryRun: boolean;
   help: boolean;
 }
 
@@ -54,6 +63,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
   let provider: string | undefined;
   let staleDays: number | undefined;
   let now: string | undefined;
+  const paths: string[] = [];
+  let adapter: string | undefined;
+  let dryRun = false;
 
   const takeValue = (flag: string, i: number): { value: string; next: number } => {
     const value = argv[i + 1];
@@ -108,15 +120,25 @@ export function parseArgs(argv: string[]): ParsedArgs {
       i = next;
     } else if (arg.startsWith("--now=")) {
       now = arg.slice("--now=".length);
+    } else if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg === "--adapter") {
+      const { value, next } = takeValue("--adapter", i);
+      adapter = value;
+      i = next;
+    } else if (arg.startsWith("--adapter=")) {
+      adapter = arg.slice("--adapter=".length);
     } else if (!arg.startsWith("-")) {
       if (command === undefined) {
         command = arg;
       } else if (command === "price" && subcommand === undefined) {
         subcommand = arg;
+      } else if (command === "ingest") {
+        paths.push(arg);
       }
     }
   }
-  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, help };
+  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, help };
 }
 
 function usage(): string {
@@ -127,16 +149,19 @@ function usage(): string {
     `  verify [--ledger <path>]          Verify the receipt ledger (default: ${DEFAULT_LEDGER})`,
     "  price <model> [--provider <p>]    Look up local pricing for a model",
     "  price check [options]             Flag stale or missing pricing entries (offline)",
+    "  ingest <log...> [options]         Normalise agent session logs into receipts",
     "",
     "Options:",
     "  --table <path>                    Pricing table (default: .modelreceipt/providers.json, else bundled)",
     "  --provider <p>                    Restrict price lookup to one provider",
     "  --stale-days <n>                  Table staleness threshold for `price check` (default: 90)",
     "  --now <YYYY-MM-DD>                Override today for `price check` (testing)",
+    "  --adapter <name>                  Force an adapter for `ingest` (claude-code, codex-cli, opencode)",
+    "  --dry-run                         Print ingest counts without writing to the ledger",
     "  --version, -v                     Print package identity",
     "  --help, -h                        Print this help",
     "",
-    "More commands (ingest, run, bench, report, doctor, proxy, emit) land in later steps.",
+    "More commands (run, bench, report, doctor, proxy, emit) land in later steps.",
   ].join("\n");
 }
 
@@ -245,6 +270,87 @@ async function runPrice(parsed: ParsedArgs): Promise<number> {
   return anyEffective ? 0 : 2;
 }
 
+async function runIngest(parsed: ParsedArgs): Promise<number> {
+  if (parsed.paths.length === 0) {
+    console.error("mr ingest: missing log path. Try: mr ingest <log.jsonl> [--dry-run] [--adapter <name>]");
+    return 1;
+  }
+
+  let table: PricingTable;
+  try {
+    table = await resolveTable(parsed.tablePath);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+
+  const on = new Date().toISOString().slice(0, 10);
+  const allReceipts: ReceiptDraft[] = [];
+  let totalLines = 0;
+  let totalIssues = 0;
+  const perFile: Array<{ path: string; agent: string; count: number; issues: number }> = [];
+
+  for (const path of parsed.paths) {
+    let content: string;
+    try {
+      content = await readFile(path, "utf8");
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const message = code === "ENOENT" ? `log not found: ${path}` : `cannot read ${path}: ${err instanceof Error ? err.message : String(err)}`;
+      console.error(`mr ingest: ${message}`);
+      return 1;
+    }
+
+    const adapter =
+      parsed.adapter !== undefined
+        ? ADAPTERS.find((a) => a.id === parsed.adapter)
+        : detectAdapter(content);
+    if (adapter === undefined || adapter === null) {
+      const known = parsed.adapter !== undefined ? parsed.adapter : ADAPTERS.map((a) => a.id).join(", ");
+      console.error(`mr ingest: no adapter for ${path} (known adapters: ${known})`);
+      return 1;
+    }
+
+    const result = adapter.ingest(content, { pricingTable: table, pricingOn: on });
+    totalLines += result.linesSeen;
+    totalIssues += result.issues.length;
+    allReceipts.push(...result.receipts);
+    perFile.push({ path, agent: result.agent, count: result.receipts.length, issues: result.issues.length });
+
+    for (const issue of result.issues) {
+      const where = issue.line !== null ? `line ${issue.line}` : "log";
+      console.error(`  [${result.agent}] ${where}: ${issue.code} — ${issue.message}`);
+    }
+  }
+
+  // Print counts.
+  console.log(`mr ingest: ${parsed.dryRun ? "dry run — " : ""}${allReceipts.length} receipt(s) from ${parsed.paths.length} log(s), ${totalLines} line(s) examined`);
+  for (const entry of perFile) {
+    console.log(`  ${entry.path}: ${entry.count} receipt(s) via ${entry.agent}, ${entry.issues} issue(s)`);
+  }
+  if (totalIssues > 0) {
+    console.log(`  ${totalIssues} issue(s) reported above (unparseable lines, unknown models, ...)`);
+  }
+
+  if (parsed.dryRun) {
+    return 0;
+  }
+
+  if (allReceipts.length === 0) {
+    console.log("  nothing to append");
+    return 0;
+  }
+
+  try {
+    await appendReceipts(parsed.ledgerPath, allReceipts);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+  console.log(`  appended ${allReceipts.length} receipt(s) to ${parsed.ledgerPath}`);
+  return 0;
+}
+
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
 
@@ -279,6 +385,8 @@ async function main(): Promise<number> {
     }
     case "price":
       return runPrice(parsed);
+    case "ingest":
+      return runIngest(parsed);
     default:
       console.error(`mr: unknown command "${parsed.command}" (commands land in later steps)`);
       return 1;

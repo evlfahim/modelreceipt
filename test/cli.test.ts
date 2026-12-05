@@ -322,5 +322,116 @@ describe("mr CLI", () => {
       expect(res.status).toBe(0);
       expect(res.stdout).toContain("valid: 2");
     });
+
+    describe("mr ingest (end-to-end)", () => {
+      const FIXTURES = new URL("../fixtures/logs/", import.meta.url);
+
+      it("dry-run prints counts without writing to the ledger", () => {
+        const res = runCli([
+          "ingest",
+          fileURLToPath(new URL("claude-code-session.jsonl", FIXTURES)),
+          "--dry-run",
+        ]);
+        expect(res.status).toBe(0);
+        expect(res.stdout).toContain("dry run");
+        expect(res.stdout).toContain("4 receipt(s)");
+        expect(res.stdout).toContain("claude-code");
+        expect(res.stdout).not.toContain("appended");
+      });
+
+      it("dry-run works for codex-cli and opencode fixtures", () => {
+        const codex = runCli([
+          "ingest",
+          fileURLToPath(new URL("codex-cli-rollout.jsonl", FIXTURES)),
+          "--dry-run",
+        ]);
+        expect(codex.status).toBe(0);
+        expect(codex.stdout).toContain("4 receipt(s)");
+        expect(codex.stdout).toContain("codex-cli");
+
+        const opencode = runCli([
+          "ingest",
+          fileURLToPath(new URL("opencode-session.json", FIXTURES)),
+          "--dry-run",
+        ]);
+        expect(opencode.status).toBe(0);
+        expect(opencode.stdout).toContain("4 receipt(s)");
+        expect(opencode.stdout).toContain("opencode");
+      });
+
+      it("appends normalised receipts to the ledger and they verify", () => {
+        const res = runCli([
+          "ingest",
+          fileURLToPath(new URL("claude-code-session.jsonl", FIXTURES)),
+          "--ledger",
+          ledgerPath,
+        ]);
+        expect(res.status).toBe(0);
+        expect(res.stdout).toContain("appended 4 receipt(s)");
+        const verify = runCli(["verify", "--ledger", ledgerPath]);
+        expect(verify.status).toBe(0);
+        expect(verify.stdout).toContain("valid: 4");
+      });
+
+      it("ingests all three fixture logs into one ledger", () => {
+        const res = runCli([
+          "ingest",
+          fileURLToPath(new URL("claude-code-session.jsonl", FIXTURES)),
+          fileURLToPath(new URL("codex-cli-rollout.jsonl", FIXTURES)),
+          fileURLToPath(new URL("opencode-session.json", FIXTURES)),
+          "--ledger",
+          ledgerPath,
+        ]);
+        expect(res.status).toBe(0);
+        expect(res.stdout).toContain("12 receipt(s)");
+        const verify = runCli(["verify", "--ledger", ledgerPath]);
+        expect(verify.status).toBe(0);
+        expect(verify.stdout).toContain("valid: 12");
+      });
+
+      it("forces an adapter with --adapter", () => {
+        const res = runCli([
+          "ingest",
+          fileURLToPath(new URL("opencode-session.json", FIXTURES)),
+          "--adapter",
+          "opencode",
+          "--dry-run",
+        ]);
+        expect(res.status).toBe(0);
+        expect(res.stdout).toContain("opencode");
+      });
+
+      it("exits 1 for a missing log file", () => {
+        const res = runCli(["ingest", join(dir, "absent.jsonl"), "--dry-run"]);
+        expect(res.status).toBe(1);
+        expect(res.stderr).toContain("log not found");
+      });
+
+      it("exits 1 when no adapter matches", async () => {
+        const bogus = join(dir, "bogus.log");
+        const { writeFile } = await import("node:fs/promises");
+        await writeFile(bogus, "hello world\n", "utf8");
+        const res = runCli(["ingest", bogus, "--dry-run"]);
+        expect(res.status).toBe(1);
+        expect(res.stderr).toContain("no adapter");
+      });
+
+      it("exits 1 when no log path is given", () => {
+        const res = runCli(["ingest"]);
+        expect(res.status).toBe(1);
+        expect(res.stderr).toContain("missing log path");
+      });
+
+      it("reports issues for corrupt lines but still ingests the rest", () => {
+        const res = runCli([
+          "ingest",
+          fileURLToPath(new URL("claude-code-session.jsonl", FIXTURES)),
+          "--dry-run",
+        ]);
+        expect(res.status).toBe(0);
+        expect(res.stderr).toContain("unparseable_line");
+        expect(res.stdout).toContain("1 issue(s)");
+      });
+    });
   });
 });

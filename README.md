@@ -82,6 +82,32 @@ node dist/src/cli/mr.js price check                      # offline health check 
 
 Errors are `CostEngineError` with stable codes: `unknown_model`, `invalid_tokens`, `invalid_pricing`, `invalid_options`. Unit tests check published Anthropic (Sonnet 4.5 $3/$15, cache read 0.1x, cache write 1.25x; Opus 4.1 $15/$75; Haiku 3.5 $0.80/$4) and OpenAI (GPT-5 $1.25/$10, GPT-4.1 $2/$8 with cached input at 0.25x, o3 $2/$8) pricing examples.
 
+## Session-log adapters
+
+`src/adapters/` normalises existing agent session logs into receipt drafts. Adapters are pure (log text in, drafts out — no fs, no network); the CLI owns paths.
+
+| Adapter | Agent | Log format | Key fields |
+| --- | --- | --- | --- |
+| `claude-code` | `claude-code` | JSONL (`~/.claude/projects/...`) | `type:"assistant"` lines with `message.model` + `message.usage` (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`) |
+| `codex-cli` | `codex-cli` | JSONL rollout files | `session_meta` (requested model), `turn_context` (actual model), `event_msg`/`token_count` with `last_token_usage` or `total_token_usage` deltas |
+| `opencode` | `opencode` | JSON array or JSONL of message-info files | `role:"assistant"` with `providerID`, `model`, `tokens.{input,output,reasoning,cache.{read,write}}` |
+
+Each adapter exposes `detect(content)` and `ingest(content, options)`; `detectAdapter(content)` picks the right one automatically. Conventions:
+
+- Provider is derived from the model id (`claude*` → anthropic, `gpt*`/`o*` → openai) or taken from the log's provider field (OpenCode).
+- Cost is computed locally against the pricing table and stamped with `price_table_version`; unknown models get `cost_usd: 0` plus an `unknown_model` issue.
+- Latency is measured between consecutive turns/events in the same session (logs don't record per-turn latency); outcome is `unknown` with `exit_code: null` — binding subprocess outcomes is `mr run`'s job (step 8).
+- Ids are deterministic (content-derived) unless an `idFactory` is injected, so re-ingesting the same log is idempotent.
+- Corrupt lines, missing models and unknown providers are reported as structured issues (`{line, code, message}`) without aborting the ingest.
+
+```bash
+node dist/src/cli/mr.js ingest ~/.claude/projects/x/y.jsonl --dry-run   # print counts only
+node dist/src/cli/mr.js ingest log1.jsonl log2.json --ledger .modelreceipt/receipts.jsonl
+node dist/src/cli/mr.js ingest log.jsonl --adapter codex-cli            # force an adapter
+```
+
+`mr ingest` appends normalised receipts through the ledger (atomic, schema-stamped, validated), so `mr verify` passes on the result. Committed fixture logs live in `fixtures/logs/`.
+
 ## Layout
 
 ```

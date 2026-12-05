@@ -91,3 +91,25 @@ export {
 } from "./cost.js";
 
 export type { CostBreakdown, CostErrorCode, CostOptions, StampedCost } from "./cost.js";
+
+export {
+  ADAPTERS,
+  claudeCodeAdapter,
+  codexCliAdapter,
+  detectAdapter,
+  detectClaudeCode,
+  detectCodexCli,
+  detectOpenCode,
+  ingestClaudeCode,
+  ingestCodexCli,
+  ingestOpenCode,
+  openCodeAdapter,
+} from "../adapters/index.js";
+
+export type {
+  AdapterOptions,
+  IngestIssue,
+  IngestResult,
+  ReceiptDraft,
+  SessionLogAdapter,
+} from "../adapters/index.js";
