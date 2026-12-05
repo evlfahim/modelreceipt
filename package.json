@@ -1,0 +1,37 @@
+{
+  "name": "modelreceipt",
+  "version": "0.1.0",
+  "description": "Local-first ledger that stamps one verifiable receipt per AI run: provider, model, cache-split tokens, cost, latency and bound outcome.",
+  "main": "dist/src/core/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "keywords": [
+    "ai",
+    "receipt",
+    "ledger",
+    "llm",
+    "cost",
+    "audit"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "type": "module",
+  "types": "dist/src/core/index.d.ts",
+  "bin": {
+    "mr": "dist/src/cli/mr.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/core/index.d.ts",
+      "default": "./dist/src/core/index.js"
+    }
+  }
+}
