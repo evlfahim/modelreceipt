@@ -2,9 +2,66 @@
 
 Local-first ledger that stamps one verifiable receipt per AI run — provider, model actually used, cache-split tokens, cost, latency, and a bound outcome (exit code, tests, git diff) — so model choice becomes auditable, comparable and defensible instead of buried in chat logs.
 
+Everything runs locally: the ledger is a JSONL file on disk, costs are computed against a versioned local pricing table, and `mr doctor` proves no outbound network calls happen during ingest or report. No accounts, no paid services, no server.
 
+## Install
 
-Defined in `src/core/schema.ts`, exported from `modelreceipt-core`:
+Requires Node.js 20+ (developed on Node 22). Zero runtime dependencies.
+
+```bash
+git clone <this repo> modelreceipt
+cd modelreceipt
+npm install          # dev dependencies only (typescript, vitest)
+npm run build        # compile to dist/
+npm link             # optional: puts `mr` on your PATH
+```
+
+Without `npm link`, invoke the CLI as `node dist/src/cli/mr.js <command>` (that is how every example below is written; if you linked it, drop the prefix and just run `mr ...`).
+
+## Quickstart
+
+```bash
+# 1. Ingest an existing agent session log (auto-detects Claude Code / Codex CLI / OpenCode)
+node dist/src/cli/mr.js ingest ~/.claude/projects/x/y.jsonl --dry-run   # counts only
+node dist/src/cli/mr.js ingest ~/.claude/projects/x/y.jsonl
+
+# 2. Or wrap a command and bind its outcome (exit code, git diff, tests) to a receipt
+node dist/src/cli/mr.js run --model claude-sonnet-4-5 -- npm run build --tests "npm test"
+
+# 3. Or point any OpenAI SDK at the local recording proxy
+node dist/src/cli/mr.js proxy --port 8787 --upstream https://api.openai.com
+
+# 4. Inspect: verify integrity, explain surprising numbers, check the pricing table
+node dist/src/cli/mr.js verify
+node dist/src/cli/mr.js why
+node dist/src/cli/mr.js price check
+
+# 5. Compare models on one task, then render the dashboard
+node dist/src/cli/mr.js bench --task task.txt --models claude-sonnet-4-5,gpt-5 --out score.json
+node dist/src/cli/mr.js report --html out/receipts.html --scorecard score.json
+xdg-open out/receipts.html        # one self-contained file, opens over file://
+
+# 6. Prove privacy
+node dist/src/cli/mr.js doctor
+```
+
+Receipts land in `.modelreceipt/receipts.jsonl` by default; every command takes `--ledger <path>` to override.
+
+## Adapter table
+
+| Agent | Adapter | How receipts get in |
+| --- | --- | --- |
+| Claude Code | `claude-code` | `mr ingest <session.jsonl>` — parses `~/.claude/projects/...` JSONL logs |
+| Codex CLI | `codex-cli` | `mr ingest <rollout.jsonl>` — parses rollout files (`session_meta` / `turn_context` / `token_count`) |
+| OpenCode | `opencode` | `mr ingest <session.json>` — parses message-info JSON/JSONL |
+| Cursor | `cursor` | `scripts/cursor-hook.mjs` wired into Cursor's `afterChatCompletion` hook, piping into `mr emit` |
+| Anything else | generic | `mr emit` (stdin JSON), `mr proxy` (OpenAI-compatible recording proxy), `mr run -- <cmd>` (outcome binding) |
+
+`mr ingest` auto-detects the adapter; force one with `--adapter <name>`. Details and payload shapes are in the sections below.
+
+## Receipt schema
+
+One receipt = one AI run. Defined in `src/core/schema.ts`, exported from `modelreceipt-core`:
 
 | Field | Type | Notes |
 | --- | --- | --- |
@@ -308,6 +365,74 @@ node dist/src/cli/mr.js doctor --ledger .modelreceipt/receipts.jsonl
 ```
 
 The core API is headless: `hashPrompt(text)`, `stripPromptText(payload)`, `redactAllowlisted(text, rules)`, `redactReceipt(receipt, rules)`, `createNetworkGuard()` (install/restore/reset, records and rejects every attempt), `scanLedgerForPromptText(path)`, `runDoctor(options)` and `formatDoctorReport(report)` — all exported from `modelreceipt-core`.
+
+## Turn it into a plugin
+
+The core ships as a headless npm package, `modelreceipt-core` (`package.json` `exports["."]` → `dist/src/core/index.js`). It has **no DOM, no CLI and no filesystem-path assumptions** — every function takes data in and returns data out; paths, clocks, command runners and id factories are injected by the caller. The `mr` CLI and the HTML dashboard are thin wrappers over exactly this API, so a plugin (VS Code extension, web app, CI job) can depend only on the core.
+
+### Core API surface
+
+| Area | Exports (from `modelreceipt-core`) |
+| --- | --- |
+| Schema | `validateReceipt`, `parseReceipt`, `RECEIPT_SCHEMA_VERSION`, `SchemaValidationError`, types `Receipt`, `TokenSplit`, `Outcome`, `Policy` |
+| Ledger | `appendReceipt`, `appendReceipts`, `readLedger`, `verifyLedger`, `parseLedgerContent`, `formatVerifyReport` (content in / lines out; the caller owns the file) |
+| Pricing | `parsePricingTable`, `validatePricingTable`, `loadPricingTable`, `lookupModel`, `findModelAcrossProviders`, `isEffectiveOn`, `checkPricingTable`, `DEFAULT_PRICING_TABLE` |
+| Cost | `computeCost`, `computeCostForModel`, `stampReceiptCost`, `roundUsd`, `formatUsd`, `formatCostBreakdown` |
+| Adapters | `ADAPTERS`, `detectAdapter`, `claudeCodeAdapter`, `codexCliAdapter`, `openCodeAdapter`, `cursorAdapter` — pure: log text in, receipt drafts + issues out |
+| Emit / proxy | `emitFromText`, `emitBatch`, `parseEmitPayloads`, `tokensFromUsage`; `startProxy`, `usageFromResponse`, `usageFromSseStream` |
+| Outcome capture | `captureOutcome`, `parseShortstat`, `parseTestOutput`, `spawnCommand`, `spawnGit` — runners injectable, so no subprocesses are required |
+| Explanations | `explainReceipt`, `explainLedger`, `detectSilentSwitch`, `detectRetries`, `detectFallbacks`, `detectCacheRewriteAfterIdleGap`, `formatExplanations` |
+| Budget guard | `parseBudgetConfig`, `validateBudgetConfig`, `estimateRunCost`, `sumSpend`, `checkBudget`, `formatBudgetDecision`, `DEFAULT_BUDGET_CONFIG` |
+| Bench | `parseTaskFile`, `runBench`, `mockProvider`, `paretoFrontier`, `pickWinner`, `formatScorecard`, `stringifyScorecard` — providers injectable (`BenchProvider`) |
+| Report | `buildReportData`, `renderDashboardHtml`, `generateDashboard`, `isAcceptedChange` — data in, HTML string out |
+| Privacy | `hashPrompt`, `stripPromptText`, `redactAllowlisted`, `redactReceipt`, `createNetworkGuard`, `scanLedgerForPromptText`, `runDoctor`, `formatDoctorReport`, `DEFAULT_REDACTION_ALLOWLIST` |
+
+### VS Code extension wiring
+
+A VS Code extension depends only on `modelreceipt-core` and reuses everything the CLI does:
+
+1. **Commands** — register `mr.receiptToday` (read the ledger via `readLedger`, filter to today, show totals with `formatUsd`), `mr.bench` (call `runBench` with `mockProvider` or a real `BenchProvider`, render `formatScorecard` into an output channel) and `mr.cap` (load the budget config with `parseBudgetConfig`, run `checkBudget`, surface `formatBudgetDecision` as a warning message).
+2. **Dashboard in a WebviewPanel** — call `generateDashboard({ receipts })`, write the HTML to a temp file (or pass the string through), and load it with `webview.asWebviewUri(vscode.Uri.file(htmlPath))` so it renders inside the panel with no server.
+3. **Live session spend** — a `StatusBarItem` fed by a `FileSystemWatcher` on the ledger file: on change, re-read with `readLedger`, sum `cost_usd` with `sumSpend`, and update the status bar text.
+4. **Terminal task** — contribute a task that prefixes shell commands with `mr run --`, e.g. `mr run --model claude-sonnet-4-5 --tests "npm test" -- <your command>`, so every terminal run gets an outcome receipt.
+5. **Settings → caps** — map extension settings (`modelreceipt.cap.perRunUsd`, `perSessionUsd`, `perProjectUsd`) onto the core budget config: `parseBudgetConfig(JSON.stringify({ version: 1, ...settings }))`, then `checkBudget` before launching any agent task.
+
+Minimal sketch:
+
+```ts
+import * as vscode from "vscode";
+import {
+  readLedger, sumSpend, formatUsd, generateDashboard,
+} from "modelreceipt-core";
+
+const ledgerPath = ".modelreceipt/receipts.jsonl";         // path injected by the extension
+
+async function validReceipts() {
+  const lines = await readLedger(ledgerPath);              // async; classifies each line
+  return lines.filter((l) => l.status === "valid").map((l) => l.receipt!);
+}
+
+export function activate(context: vscode.ExtensionContext) {
+  const bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
+  const refresh = async () => {
+    const receipts = await validReceipts();
+    bar.text = `$(credit-card) ${formatUsd(sumSpend(receipts, null, null).project)}`;
+    bar.show();
+  };
+  context.subscriptions.push(
+    bar,
+    vscode.workspace.createFileSystemWatcher("**/.modelreceipt/receipts.jsonl", refresh, refresh, refresh),
+    vscode.commands.registerCommand("mr.receiptToday", refresh),
+    vscode.commands.registerCommand("mr.dashboard", async () => {
+      const html = generateDashboard({ receipts: await validReceipts() }); // HTML string
+      const panel = vscode.window.createWebviewPanel("mr", "ModelReceipt", vscode.ViewColumn.Beside, {});
+      panel.webview.html = html;                            // or write to a temp file + asWebviewUri
+    }),
+  );
+}
+```
+
+The same pattern works for any host: the core never touches `process.cwd()`, `fetch` or the DOM, so a browser extension, a CI step or a web app can embed it unchanged.
 
 ## Layout
 
