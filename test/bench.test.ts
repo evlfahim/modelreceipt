@@ -251,8 +251,12 @@ describe("paretoFrontier", () => {
     const rows = [
       row({ model: "cheap-slow", costUsd: 0.1, latencyMs: 5000, quality: 0.5 }),
       row({ model: "fast-pricey", costUsd: 1, latencyMs: 200, quality: 0.5 }),
-      row({ model: "middle", costUsd: 0.5, latencyMs: 1000, quality: 0.3 }),
-      row({ model: "dominated", costUsd: 0.9, latencyMs: 4000, quality: 0.3 }),
+      // "middle" is dominated by cheap-slow: cheaper (0.1 < 0.5), same latency,
+      // better quality (0.5 > 0.3).
+      row({ model: "middle", costUsd: 0.5, latencyMs: 5000, quality: 0.3 }),
+      // "dominated" is dominated by fast-pricey: cheaper (1 < 1.2), faster
+      // (200 < 4000), better quality (0.5 > 0.3).
+      row({ model: "dominated", costUsd: 1.2, latencyMs: 4000, quality: 0.3 }),
     ];
     expect(paretoFrontier(rows)).toEqual([0, 1]);
   });

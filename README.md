@@ -244,6 +244,25 @@ Config file (`version`, `per_run_usd`, `per_session_usd`, `per_project_usd`, `no
 
 Exit codes: 0 = within all caps, 1 = bad config / unpriced model, 2 = cap breach (halt). `--estimate-only` prints the estimate and decision without ever writing. The core API is headless: `parseBudgetConfig`, `validateBudgetConfig`, `estimateRunCost`, `sumSpend`, `checkBudget` and `formatBudgetDecision` are exported from `modelreceipt-core` — config in, decisions out, no fs, no clock.
 
+## Bench harness: `mr bench`
+
+Run the same task across a model matrix and get an auditable scorecard. The task file is hashed (SHA-256) so every row shares one `taskHash`; each cell produces a schema-valid receipt appended to the ledger, linked by `run_id`.
+
+```bash
+# Mock provider by default — deterministic, offline, no keys needed
+node dist/src/cli/mr.js bench --task task.txt --models claude-3-5-haiku,gpt-5,gpt-5-mini
+
+# Machine-readable output (progress goes to stderr)
+node dist/src/cli/mr.js bench --task task.txt --models gpt-5 --json
+
+# Custom pricing table, custom ledger, dry run (no ledger writes)
+node dist/src/cli/mr.js bench --task task.txt --models gpt-5 --table my-prices.json --ledger out.jsonl --dry-run
+```
+
+The task file may be plain text or JSON (`{ "name": "haiku", "task": "..." }`); the hash always covers the raw file bytes. The scorecard shows per-model cost (priced locally against the versioned table), latency, TTFT, tokens, quality, status, and the derived metrics ($ per accepted change, $ per passing test, tokens per diff line). Below the table it prints the **Pareto frontier** over cost/latency/quality (a row is on the frontier when no other row is at-least-as-good on all three with a strict improvement on one) and the **winner** (highest quality, tie-broken by cost then latency). A failing cell never sinks the bench — it stays in the scorecard with status `failure`.
+
+The core API is headless: `parseTaskFile`, `mockProvider`, `runBench`, `paretoFrontier`, `pickWinner`, `formatScorecard` and `stringifyScorecard` are exported from `modelreceipt-core`. Providers are injectable (`BenchProvider`), so real keys can be wired in later without touching the harness.
+
 ## Layout
 
 ```
