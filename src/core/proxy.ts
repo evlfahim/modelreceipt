@@ -323,7 +323,8 @@ export async function startProxy(options: ProxyServerOptions): Promise<ProxyServ
         error: { message: `mr proxy: upstream unreachable: ${upstreamError ?? "unknown error"}`, run_id: runId },
       });
       res.writeHead(502, { "content-type": "application/json" });
-      res.end(errorBody);
+      // The failure receipt is durable before the 502 reaches the client, so
+      // callers can read the ledger immediately after their call.
       await recordReceipt({
         runId,
         requestedModel,
@@ -341,13 +342,13 @@ export async function startProxy(options: ProxyServerOptions): Promise<ProxyServ
       }).catch(() => {
         // A ledger failure must never break the relay.
       });
+      res.end(errorBody);
       return;
     }
 
     stats.forwarded += 1;
     const headers = filterHeaders(upstreamRes.headers);
     res.writeHead(upstreamRes.status, headers);
-    res.end(upstreamRes.body);
 
     // Record the receipt after relaying, so client latency is not inflated.
     const actualModel = actualModelFromResponse(upstreamRes.body) ?? requestedModel;
@@ -367,6 +368,9 @@ export async function startProxy(options: ProxyServerOptions): Promise<ProxyServ
       ledgerPath,
       stats,
     });
+    // Hand the response back only once the receipt is durable, so clients
+    // that read the ledger immediately after their call see it.
+    res.end(upstreamRes.body);
   }
 
   async function handleStream(req: IncomingMessage, res: ServerResponse, body: string): Promise<void> {
@@ -405,7 +409,6 @@ export async function startProxy(options: ProxyServerOptions): Promise<ProxyServ
     if (stream.startsWith("data:")) {
       ttftMs = Date.now() - startedAt;
     }
-    res.end(stream);
 
     const latencyMs = Date.now() - startedAt;
     const actualModel = actualModelFromResponse(stream) ?? requestedModel;
@@ -426,6 +429,9 @@ export async function startProxy(options: ProxyServerOptions): Promise<ProxyServ
       ledgerPath,
       stats,
     });
+    // Hand the stream back only once the receipt is durable, so clients
+    // that read the ledger immediately after their call see it.
+    res.end(stream);
   }
 
   async function recordReceipt(input: {

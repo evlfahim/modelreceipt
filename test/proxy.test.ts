@@ -153,8 +153,9 @@ describe("proxy: end-to-end", () => {
     expect(receipt?.tokens.output).toBe(40);
     expect(receipt?.outcome.status).toBe("success");
     expect(receipt?.prompt_hash).toMatch(/^[0-9a-f]{64}$/);
-    // Priced on the actual model: gpt-5-mini $0.25/$2.
-    expect(receipt?.cost_usd).toBeCloseTo(70 * 0.25e-6 + 30 * 0.025e-6 + 40 * 2e-6, 6);
+    // Priced on the actual model: gpt-5-mini $0.25/$2, cache read at 0.1x
+    // (the cost engine rounds each component to 6 decimals).
+    expect(receipt?.cost_usd).toBeCloseTo(70 * 0.25e-6 + 30 * 0.025e-6 + 40 * 2e-6, 5);
 
     // Stats reflect the call.
     const stats = server.stats();

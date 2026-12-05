@@ -286,7 +286,7 @@ describe("adapter registry", () => {
     expect(detectAdapter("")).toBeNull();
   });
 
-  it("exposes all three adapters", () => {
-    expect(ADAPTERS.map((a) => a.id)).toEqual(["claude-code", "codex-cli", "opencode"]);
+  it("exposes all four adapters (including cursor)", () => {
+    expect(ADAPTERS.map((a) => a.id)).toEqual(["claude-code", "codex-cli", "opencode", "cursor"]);
   });
 });

@@ -28,7 +28,11 @@
  * `mr` on PATH) and never touches the network itself.
  */
 
-
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
@@ -81,14 +85,25 @@ export function cursorEventToEmitPayload(event) {
   };
 
   // Tokens: accept the receipt split, OpenAI usage, or Cursor's own fields.
+  // Cursor reports cached_tokens as a flat field; OpenAI nests it under
+  // prompt_tokens_details.cached_tokens.
   const tokens = isPlainObject(event.tokens) ? event.tokens : isPlainObject(event.usage) ? event.usage : null;
   if (tokens !== null) {
+    const details = isPlainObject(tokens.prompt_tokens_details) ? tokens.prompt_tokens_details : null;
+    const cached =
+      tokens.cache_read_input ??
+      tokens.cached_tokens ??
+      (details !== null ? details.cached_tokens : undefined) ??
+      0;
+    const fresh = tokens.fresh_input ?? tokens.prompt_tokens ?? tokens.input_tokens ?? 0;
+    const output = tokens.output ?? tokens.completion_tokens ?? tokens.output_tokens ?? 0;
+    const reasoning = tokens.reasoning ?? tokens.reasoning_tokens ?? 0;
     payload.tokens = {
-      fresh_input: tokens.fresh_input ?? tokens.prompt_tokens ?? tokens.input_tokens ?? 0,
-      cache_read_input: tokens.cache_read_input ?? tokens.cached_tokens ?? 0,
+      fresh_input: fresh,
+      cache_read_input: cached,
       cache_write_input: tokens.cache_write_input ?? 0,
-      reasoning: tokens.reasoning ?? tokens.reasoning_tokens ?? 0,
-      output: tokens.output ?? tokens.completion_tokens ?? tokens.output_tokens ?? 0,
+      reasoning,
+      output,
     };
   }
 
@@ -161,7 +176,7 @@ async function main() {
   const emitArgs = ["emit", "--agent", "cursor"];
   if (ledgerPath !== undefined) emitArgs.push("--ledger", ledgerPath);
 
-
+  const child = spawn(process.execPath, [cli, ...emitArgs], { stdio: ["pipe", "inherit", "inherit"] });
   child.stdin.write(JSON.stringify(payload));
   child.stdin.end();
   child.on("exit", (code) => {
@@ -169,7 +184,7 @@ async function main() {
   });
 }
 
-
+const invokedDirectly = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (invokedDirectly) {
   main().catch((err) => {

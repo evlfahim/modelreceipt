@@ -371,7 +371,9 @@ export function emitOne(payload: unknown, options: EmitOptions = {}, index: numb
     actual_model: actualModel,
     tokens,
     cost_usd: 0,
-    price_table_version: "",
+    // The schema requires a non-empty string; "unpriced" marks receipts
+    // emitted without a pricing table (cost recomputable later via `mr price`).
+    price_table_version: "unpriced",
     latency_ms: Math.round(latency),
     ttft_ms: ttft,
     retries,

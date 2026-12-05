@@ -91,14 +91,17 @@ describe("cursor adapter: ingest", () => {
     const draft = result.receipts[0]!;
     expect(draft.agent).toBe("cursor");
     expect(draft.provider).toBe("anthropic");
-    expect(draft.tokens.fresh_input).toBe(1200);
+    // The hook maps Cursor's flat token fields onto the receipt split:
+    // prompt_tokens is the total input, cached_tokens is the cached part of
+    // it, so fresh_input = prompt_tokens - cached_tokens.
+    expect(draft.tokens.fresh_input).toBe(400);
     expect(draft.tokens.cache_read_input).toBe(800);
     expect(draft.tokens.output).toBe(340);
     expect(draft.latency_ms).toBe(4200);
     expect(draft.prompt_hash).toMatch(/^[0-9a-f]{64}$/);
     expect(draft.git_sha).toBe("abc1234");
-    // 1200 fresh input @ $3/Mtok + 800 cache read @ 0.1x + 340 output @ $15/Mtok
-    expect(draft.cost_usd).toBeCloseTo(1200 * 3e-6 + 800 * 0.3e-6 + 340 * 15e-6, 6);
+    // 400 fresh input @ $3/Mtok + 800 cache read @ 0.1x + 340 output @ $15/Mtok
+    expect(draft.cost_usd).toBeCloseTo(400 * 3e-6 + 800 * 0.3e-6 + 340 * 15e-6, 6);
     expect(validateReceipt(asReceipt(draft)).ok).toBe(true);
   });
 

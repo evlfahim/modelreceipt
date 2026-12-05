@@ -150,13 +150,16 @@ describe("mr proxy (end-to-end)", () => {
     const proc = child;
     const stdout = await new Promise<string>((resolve, reject) => {
       let out = "";
-      const timer = setTimeout(() => reject(new Error("proxy did not start")), 10000);
+      const timer = setTimeout(() => reject(new Error(`proxy did not start (stdout so far: ${out})`)), 10000);
       proc.stdout!.on("data", (chunk: Buffer) => {
         out += chunk.toString();
-        if (out.includes("listening on")) {
+        if (out.includes("press Ctrl+C to stop")) {
           clearTimeout(timer);
           resolve(out);
         }
+      });
+      proc.stderr!.on("data", (chunk: Buffer) => {
+        out += chunk.toString();
       });
       proc.on("exit", () => reject(new Error(`proxy exited early: ${out}`)));
     });
