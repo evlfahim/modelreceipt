@@ -208,3 +208,25 @@ export type {
   ProxyServerOptions,
   ProxyStats,
 } from "./proxy.js";
+
+export {
+  BENCH_SCHEMA_VERSION,
+  BenchError,
+  formatScorecard,
+  mockProvider,
+  parseTaskFile,
+  paretoFrontier,
+  pickWinner,
+  runBench,
+  stringifyScorecard,
+  totalTokens,
+} from "./bench.js";
+
+export type {
+  BenchCallResult,
+  BenchOptions,
+  BenchProvider,
+  BenchResult,
+  BenchRow,
+  BenchTask,
+} from "./bench.js";

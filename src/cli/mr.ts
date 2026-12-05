@@ -48,6 +48,13 @@ import {
   stringifyBudgetConfig,
 } from "../core/budget.js";
 import type { BudgetConfig } from "../core/budget.js";
+import {
+  BenchError,
+  formatScorecard,
+  parseTaskFile,
+  runBench,
+  stringifyScorecard,
+} from "../core/bench.js";
 import { ADAPTERS, detectAdapter } from "../adapters/index.js";
 import type { ReceiptDraft } from "../adapters/index.js";
 
@@ -110,6 +117,14 @@ interface ParsedArgs {
   capReasoning: number | undefined;
   /** For `mr cap --check`: print the estimate only, never write. */
   capEstimateOnly: boolean;
+  /** For `mr bench`: path to the task file. */
+  benchTask: string | undefined;
+  /** For `mr bench`: comma-separated model matrix. */
+  benchModels: string[];
+  /** For `mr bench`: print the scorecard as JSON instead of text. */
+  benchJson: boolean;
+  /** For `mr bench`: write the scorecard JSON to this path. */
+  benchOut: string | undefined;
   help: boolean;
 }
 
@@ -145,6 +160,10 @@ export function parseArgs(argv: string[]): ParsedArgs {
   let capCacheWrite: number | undefined;
   let capReasoning: number | undefined;
   let capEstimateOnly = false;
+  let benchTask: string | undefined;
+  const benchModels: string[] = [];
+  let benchJson = false;
+  let benchOut: string | undefined;
 
   const takeValue = (flag: string, i: number): { value: string; next: number } => {
     const value = argv[i + 1];
@@ -375,6 +394,30 @@ export function parseArgs(argv: string[]): ParsedArgs {
       capReasoning = n;
     } else if (arg === "--estimate-only") {
       capEstimateOnly = true;
+    } else if (arg === "--task") {
+      const { value, next } = takeValue("--task", i);
+      benchTask = value;
+      i = next;
+    } else if (arg.startsWith("--task=")) {
+      benchTask = arg.slice("--task=".length);
+    } else if (arg === "--models") {
+      const { value, next } = takeValue("--models", i);
+      for (const m of value.split(",")) {
+        if (m.trim() !== "") benchModels.push(m.trim());
+      }
+      i = next;
+    } else if (arg.startsWith("--models=")) {
+      for (const m of arg.slice("--models=".length).split(",")) {
+        if (m.trim() !== "") benchModels.push(m.trim());
+      }
+    } else if (arg === "--json") {
+      benchJson = true;
+    } else if (arg === "--out") {
+      const { value, next } = takeValue("--out", i);
+      benchOut = value;
+      i = next;
+    } else if (arg.startsWith("--out=")) {
+      benchOut = arg.slice("--out=".length);
     } else if (arg === "--check") {
       // `--check` is the `mr cap` subcommand in flag form; it also works as
       // the positional `mr cap check`.
@@ -394,6 +437,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
         subcommand = arg;
       } else if (command === "ingest") {
         paths.push(arg);
+      } else if (command === "bench" && subcommand === undefined) {
+        // Tolerate `mr bench <task-file>` positional form.
+        benchTask ??= arg;
       } else if (command === "run" && runCommand === undefined) {
         // Tolerate `mr run <cmd> ...` without the `--` separator.
         runCommand = argv.slice(i).join(" ");
@@ -401,7 +447,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
       }
     }
   }
-  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, emitAgent, proxyPort, proxyUpstream, runCommand, runTests, runModel, idleGapMs, configPath, capProjected, capRunId, capSession, capModel, capProvider, capFreshInput, capOutput, capCacheRead, capCacheWrite, capReasoning, capEstimateOnly, help } as ParsedArgs;
+  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, emitAgent, proxyPort, proxyUpstream, runCommand, runTests, runModel, idleGapMs, configPath, capProjected, capRunId, capSession, capModel, capProvider, capFreshInput, capOutput, capCacheRead, capCacheWrite, capReasoning, capEstimateOnly, benchTask, benchModels, benchJson, benchOut, help } as ParsedArgs;
 }
 
 function usage(): string {
@@ -418,6 +464,7 @@ function usage(): string {
     "  run -- <cmd> [options]            Run a command and stamp an outcome receipt",
     "  why [--ledger <path>]             Explain 'why it cost this' per receipt",
     "  cap [--check] [options]           Show/set budget caps; --check pre-flights a run",
+    "  bench --task <f> --models a,b,c   Run one task across a model matrix (mock by default)",
     "",
     "Options:",
     "  --table <path>                    Pricing table (default: .modelreceipt/providers.json, else bundled)",
@@ -445,10 +492,14 @@ function usage(): string {
     "  --cache-write <n>                 Planned cache-write tokens (mr cap --check)",
     "  --reasoning-tokens <n>            Planned reasoning tokens (mr cap --check)",
     "  --estimate-only                   Print the estimate only; never write (mr cap --check)",
+    "  --task <file>                     Task file for `bench` (plain text or JSON with \"task\")",
+    "  --models a,b,c                    Model matrix for `bench` (comma-separated)",
+    "  --json                            Print the bench scorecard as JSON",
+    "  --out <path>                      Write the bench scorecard JSON to a file",
     "  --version, -v                     Print package identity",
     "  --help, -h                        Print this help",
     "",
-    "More commands (bench, report, doctor) land in later steps.",
+    "More commands (report, doctor) land in later steps.",
   ].join("\n");
 }
 
@@ -995,6 +1046,92 @@ async function runWhy(parsed: ParsedArgs): Promise<number> {
   return 0;
 }
 
+async function runBenchCommand(parsed: ParsedArgs): Promise<number> {
+  if (parsed.benchTask === undefined) {
+    console.error("mr bench: missing task. Try: mr bench --task <file> --models a,b,c");
+    return 1;
+  }
+  if (parsed.benchModels.length === 0) {
+    console.error("mr bench: missing models. Try: mr bench --task <file> --models a,b,c");
+    return 1;
+  }
+
+  let taskText: string;
+  try {
+    taskText = await readFile(parsed.benchTask, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    const message =
+      code === "ENOENT" ? `task file not found: ${parsed.benchTask}` : `cannot read ${parsed.benchTask}: ${err instanceof Error ? err.message : String(err)}`;
+    console.error(`mr bench: ${message}`);
+    return 1;
+  }
+
+  let table: PricingTable;
+  try {
+    table = await resolveTable(parsed.tablePath);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+
+  let result;
+  try {
+    result = await runBench({
+      task: parseTaskFile(taskText),
+      models: parsed.benchModels,
+      pricingTable: table,
+    });
+  } catch (err) {
+    if (err instanceof BenchError) {
+      console.error(`mr bench: [${err.code}] ${err.message}`);
+    } else {
+      console.error(err instanceof Error ? err.message : String(err));
+    }
+    return 1;
+  }
+
+  // With --json, stdout carries only the scorecard JSON; progress lines go
+  // to stderr so the output stays pipeable.
+  const note = (line: string): void => {
+    if (parsed.benchJson) console.error(line);
+    else console.log(line);
+  };
+
+  if (parsed.benchJson) {
+    console.log(stringifyScorecard(result));
+  } else {
+    console.log(formatScorecard(result));
+  }
+
+  if (parsed.benchOut !== undefined) {
+    try {
+      const { mkdir, writeFile } = await import("node:fs/promises");
+      const { dirname } = await import("node:path");
+      await mkdir(dirname(parsed.benchOut), { recursive: true });
+      await writeFile(parsed.benchOut, `${stringifyScorecard(result)}\n`, "utf8");
+      note(`  scorecard: ${parsed.benchOut}`);
+    } catch (err) {
+      console.error(`mr bench: cannot write ${parsed.benchOut}: ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
+  }
+
+  if (parsed.dryRun) {
+    note("  dry run: receipts not appended to the ledger");
+    return 0;
+  }
+
+  try {
+    await appendReceipts(parsed.ledgerPath, result.receipts);
+    note(`  receipts: appended ${result.receipts.length} row receipt(s) to ${parsed.ledgerPath}`);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+  return 0;
+}
+
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
 
@@ -1039,6 +1176,8 @@ async function main(): Promise<number> {
       return runRun(parsed);
     case "cap":
       return runCap(parsed);
+    case "bench":
+      return runBenchCommand(parsed);
     case "why":
       return runWhy(parsed);
     default:
