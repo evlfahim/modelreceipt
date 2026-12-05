@@ -113,3 +113,35 @@ export type {
   ReceiptDraft,
   SessionLogAdapter,
 } from "../adapters/index.js";
+export { cursorAdapter, detectCursor, ingestCursor, CURSOR_AGENT } from "../adapters/index.js";
+
+export {
+  EmitError,
+  EMIT_SCHEMA_VERSION,
+  emitBatch,
+  emitFromText,
+  emitOne,
+  parseEmitPayloads,
+  providerForModel as emitProviderForModel,
+  sha256Hex as emitSha256Hex,
+  tokensFromUsage,
+} from "./emit.js";
+
+export type { EmitIssue, EmitOptions, EmitResult } from "./emit.js";
+
+export {
+  actualModelFromResponse,
+  promptHashFromRequest,
+  requestedModelFromBody,
+  startProxy,
+  usageFromResponse,
+  usageFromSseStream,
+} from "./proxy.js";
+
+export type {
+  ProxyCallRecord,
+  ProxyFetch,
+  ProxyServer,
+  ProxyServerOptions,
+  ProxyStats,
+} from "./proxy.js";

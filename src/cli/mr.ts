@@ -7,9 +7,10 @@
  *   mr price <model> [--provider <p>]  look up local pricing for a model
  *   mr price check [--table <path>]    flag stale/missing pricing entries
  *   mr ingest <log...> [--dry-run]     normalise agent session logs into receipts
+ *   mr emit [--agent <name>]           normalise JSON payloads from stdin into receipts
+ *   mr proxy --port <n> [--upstream]   local OpenAI-compatible recording proxy
  *
- * Remaining subcommands (run, bench, report, doctor, proxy, emit) land in
- * later steps.
+ * Remaining subcommands (run, bench, report, doctor) land in later steps.
  */
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -27,6 +28,8 @@ import {
   parsePricingTable,
 } from "../core/pricing.js";
 import type { PricingTable } from "../core/pricing.js";
+import { emitFromText, EmitError } from "../core/emit.js";
+import { startProxy } from "../core/proxy.js";
 import { ADAPTERS, detectAdapter } from "../adapters/index.js";
 import type { ReceiptDraft } from "../adapters/index.js";
 
@@ -46,10 +49,16 @@ interface ParsedArgs {
   now: string | undefined;
   /** For `mr ingest`: log file paths. */
   paths: string[];
-  /** Force one adapter for `mr ingest` (claude-code, codex-cli, opencode). */
+  /** Force one adapter for `mr ingest` (claude-code, codex-cli, opencode, cursor). */
   adapter: string | undefined;
   /** Print counts without writing to the ledger. */
   dryRun: boolean;
+  /** For `mr emit`: agent name stamped onto receipts (default mr-emit). */
+  emitAgent: string;
+  /** For `mr proxy`: listen port (default 8787). */
+  proxyPort: number;
+  /** For `mr proxy`: upstream base URL. */
+  proxyUpstream: string | undefined;
   help: boolean;
 }
 
@@ -66,6 +75,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
   const paths: string[] = [];
   let adapter: string | undefined;
   let dryRun = false;
+  let emitAgent = "mr-emit";
+  let proxyPort = 8787;
+  let proxyUpstream: string | undefined;
 
   const takeValue = (flag: string, i: number): { value: string; next: number } => {
     const value = argv[i + 1];
@@ -128,6 +140,32 @@ export function parseArgs(argv: string[]): ParsedArgs {
       i = next;
     } else if (arg.startsWith("--adapter=")) {
       adapter = arg.slice("--adapter=".length);
+    } else if (arg === "--agent") {
+      const { value, next } = takeValue("--agent", i);
+      emitAgent = value;
+      i = next;
+    } else if (arg.startsWith("--agent=")) {
+      emitAgent = arg.slice("--agent=".length);
+    } else if (arg === "--port") {
+      const { value, next } = takeValue("--port", i);
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 0 || n > 65535) {
+        throw new Error("mr: --port requires an integer in 0..65535");
+      }
+      proxyPort = n;
+      i = next;
+    } else if (arg.startsWith("--port=")) {
+      const n = Number(arg.slice("--port=".length));
+      if (!Number.isInteger(n) || n < 0 || n > 65535) {
+        throw new Error("mr: --port requires an integer in 0..65535");
+      }
+      proxyPort = n;
+    } else if (arg === "--upstream") {
+      const { value, next } = takeValue("--upstream", i);
+      proxyUpstream = value;
+      i = next;
+    } else if (arg.startsWith("--upstream=")) {
+      proxyUpstream = arg.slice("--upstream=".length);
     } else if (!arg.startsWith("-")) {
       if (command === undefined) {
         command = arg;
@@ -138,7 +176,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
       }
     }
   }
-  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, help };
+  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, emitAgent, proxyPort, proxyUpstream, help };
 }
 
 function usage(): string {
@@ -150,18 +188,23 @@ function usage(): string {
     "  price <model> [--provider <p>]    Look up local pricing for a model",
     "  price check [options]             Flag stale or missing pricing entries (offline)",
     "  ingest <log...> [options]         Normalise agent session logs into receipts",
+    "  emit [--agent <name>]             Normalise JSON payloads from stdin into receipts",
+    "  proxy [--port <n>] [options]      Local OpenAI-compatible recording proxy",
     "",
     "Options:",
     "  --table <path>                    Pricing table (default: .modelreceipt/providers.json, else bundled)",
     "  --provider <p>                    Restrict price lookup to one provider",
     "  --stale-days <n>                  Table staleness threshold for `price check` (default: 90)",
     "  --now <YYYY-MM-DD>                Override today for `price check` (testing)",
-    "  --adapter <name>                  Force an adapter for `ingest` (claude-code, codex-cli, opencode)",
+    "  --adapter <name>                  Force an adapter for `ingest` (claude-code, codex-cli, opencode, cursor)",
     "  --dry-run                         Print ingest counts without writing to the ledger",
+    "  --agent <name>                    Agent name for `emit` receipts (default: mr-emit)",
+    "  --port <n>                        Listen port for `proxy` (default: 8787)",
+    "  --upstream <url>                  Upstream base URL for `proxy` (default: https://api.openai.com)",
     "  --version, -v                     Print package identity",
     "  --help, -h                        Print this help",
     "",
-    "More commands (run, bench, report, doctor, proxy, emit) land in later steps.",
+    "More commands (run, bench, report, doctor) land in later steps.",
   ].join("\n");
 }
 
@@ -351,6 +394,131 @@ async function runIngest(parsed: ParsedArgs): Promise<number> {
   return 0;
 }
 
+/** Reads all of stdin as UTF-8 text. */
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(chunk as Buffer);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function runEmit(parsed: ParsedArgs): Promise<number> {
+  let table: PricingTable;
+  try {
+    table = await resolveTable(parsed.tablePath);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+
+  let text: string;
+  try {
+    text = await readStdin();
+  } catch (err) {
+    console.error(`mr emit: cannot read stdin: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+
+  let result;
+  try {
+    result = emitFromText(text, {
+      pricingTable: table,
+      storePrompts: false,
+    });
+  } catch (err) {
+    if (err instanceof EmitError) {
+      console.error(`mr emit: [${err.code}] ${err.message}`);
+      return 1;
+    }
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+
+  // Stamp the requested agent onto every draft.
+  const drafts = result.receipts.map((draft) => ({ ...draft, agent: parsed.emitAgent }));
+
+  for (const issue of result.issues) {
+    const where = issue.index !== null ? `payload ${issue.index}` : "payload";
+    console.error(`  [${where}] ${issue.code} — ${issue.message}`);
+  }
+
+  if (drafts.length === 0) {
+    console.error(`mr emit: no receipts produced from ${result.payloadsSeen} payload(s)`);
+    return 1;
+  }
+
+  if (parsed.dryRun) {
+    console.log(`mr emit: dry run — ${drafts.length} receipt(s) from ${result.payloadsSeen} payload(s)`);
+    return 0;
+  }
+
+  try {
+    await appendReceipts(parsed.ledgerPath, drafts);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+  console.log(`mr emit: appended ${drafts.length} receipt(s) to ${parsed.ledgerPath}`);
+  return 0;
+}
+
+async function runProxy(parsed: ParsedArgs): Promise<number> {
+  const upstream = parsed.proxyUpstream ?? "https://api.openai.com";
+  let table: PricingTable;
+  try {
+    table = await resolveTable(parsed.tablePath);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+
+  let server;
+  try {
+    server = await startProxy({
+      upstream,
+      ledgerPath: parsed.ledgerPath,
+      pricingTable: table,
+      port: parsed.proxyPort,
+    });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EADDRINUSE") {
+      console.error(`mr proxy: port ${parsed.proxyPort} is already in use`);
+    } else {
+      console.error(err instanceof Error ? err.message : String(err));
+    }
+    return 1;
+  }
+
+  console.log(`mr proxy: listening on http://127.0.0.1:${server.port}/v1`);
+  console.log(`  forwarding to: ${upstream}`);
+  console.log(`  ledger:        ${parsed.ledgerPath}`);
+  console.log("  point your SDK/agent baseURL here; every call gets a receipt.");
+  console.log("  press Ctrl+C to stop.");
+
+  const shutdown = (): void => {
+    server
+      .close()
+      .then(() => {
+        const stats = server.stats();
+        console.log(`mr proxy: stopped after ${stats.calls} call(s), ${stats.recorded} receipt(s) recorded`);
+        process.exitCode = 0;
+      })
+      .catch(() => {
+        process.exitCode = 1;
+      });
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+
+  // Keep the event loop alive until a signal arrives.
+  await new Promise<void>(() => {
+    // Intentionally never resolves; signals drive shutdown.
+  });
+  return 0;
+}
+
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
 
@@ -387,6 +555,10 @@ async function main(): Promise<number> {
       return runPrice(parsed);
     case "ingest":
       return runIngest(parsed);
+    case "emit":
+      return runEmit(parsed);
+    case "proxy":
+      return runProxy(parsed);
     default:
       console.error(`mr: unknown command "${parsed.command}" (commands land in later steps)`);
       return 1;
