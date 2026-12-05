@@ -9,8 +9,9 @@
  *   mr ingest <log...> [--dry-run]     normalise agent session logs into receipts
  *   mr emit [--agent <name>]           normalise JSON payloads from stdin into receipts
  *   mr proxy --port <n> [--upstream]   local OpenAI-compatible recording proxy
+ *   mr doctor [--ledger <path>]        privacy check: no network, no prompt text
  *
- * Remaining subcommands (report, doctor) land in later steps.
+ * Remaining subcommands land in later steps.
  */
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -58,6 +59,13 @@ import {
 } from "../core/bench.js";
 import type { BenchResult } from "../core/bench.js";
 import { generateDashboard, ReportError } from "../core/report.js";
+import {
+  DEFAULT_REDACTION_ALLOWLIST,
+  formatDoctorReport,
+  redactReceipt,
+  runDoctor as runPrivacyDoctor,
+} from "../core/privacy.js";
+import type { DoctorCheck, RedactionRule } from "../core/privacy.js";
 import { ADAPTERS, detectAdapter } from "../adapters/index.js";
 import type { ReceiptDraft } from "../adapters/index.js";
 
@@ -132,6 +140,12 @@ interface ParsedArgs {
   reportHtml: string | undefined;
   /** For `mr report`: bench scorecard JSON files to embed. */
   reportScorecards: string[];
+  /** Privacy: explicit --no-store-prompts (hash prompts, never store text). */
+  noStorePrompts: boolean;
+  /** Privacy: explicit --store-prompts (opt-in; stamps policy.store_prompts). */
+  storePrompts: boolean;
+  /** Privacy: allowlist file for redaction (JSON array of {name, pattern}). */
+  redactAllowlist: string | undefined;
   help: boolean;
 }
 
@@ -173,6 +187,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
   let benchOut: string | undefined;
   let reportHtml: string | undefined;
   const reportScorecards: string[] = [];
+  let noStorePrompts = false;
+  let storePrompts = false;
+  let redactAllowlist: string | undefined = undefined;
 
   const takeValue = (flag: string, i: number): { value: string; next: number } => {
     const value = argv[i + 1];
@@ -439,6 +456,16 @@ export function parseArgs(argv: string[]): ParsedArgs {
       i = next;
     } else if (arg.startsWith("--scorecard=")) {
       reportScorecards.push(arg.slice("--scorecard=".length));
+    } else if (arg === "--no-store-prompts") {
+      noStorePrompts = true;
+    } else if (arg === "--store-prompts") {
+      storePrompts = true;
+    } else if (arg === "--redact-allowlist") {
+      const { value, next } = takeValue("--redact-allowlist", i);
+      redactAllowlist = value;
+      i = next;
+    } else if (arg.startsWith("--redact-allowlist=")) {
+      redactAllowlist = arg.slice("--redact-allowlist=".length);
     } else if (arg === "--check") {
       // `--check` is the `mr cap` subcommand in flag form; it also works as
       // the positional `mr cap check`.
@@ -471,7 +498,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
       }
     }
   }
-  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, emitAgent, proxyPort, proxyUpstream, runCommand, runTests, runModel, idleGapMs, configPath, capProjected, capRunId, capSession, capModel, capProvider, capFreshInput, capOutput, capCacheRead, capCacheWrite, capReasoning, capEstimateOnly, benchTask, benchModels, benchJson, benchOut, reportHtml, reportScorecards, help } as ParsedArgs;
+  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, emitAgent, proxyPort, proxyUpstream, runCommand, runTests, runModel, idleGapMs, configPath, capProjected, capRunId, capSession, capModel, capProvider, capFreshInput, capOutput, capCacheRead, capCacheWrite, capReasoning, capEstimateOnly, benchTask, benchModels, benchJson, benchOut, reportHtml, reportScorecards, noStorePrompts, storePrompts, redactAllowlist, help } as ParsedArgs;
 }
 
 function usage(): string {
@@ -490,6 +517,7 @@ function usage(): string {
     "  cap [--check] [options]           Show/set budget caps; --check pre-flights a run",
     "  bench --task <f> --models a,b,c   Run one task across a model matrix (mock by default)",
     "  report --html <out.html>          Generate the self-contained HTML dashboard",
+    "  doctor [--ledger <path>]          Privacy check: no network calls, no prompt text in the ledger",
     "",
     "Options:",
     "  --table <path>                    Pricing table (default: .modelreceipt/providers.json, else bundled)",
@@ -523,10 +551,14 @@ function usage(): string {
     "  --out <path>                      Write the bench scorecard JSON to a file",
     "  --html <path>                     Output path for `report` (self-contained HTML)",
     "  --scorecard <path>                Bench scorecard JSON to embed in `report` (repeatable)",
+    "  --no-store-prompts                Privacy: hash prompts, never store prompt text (default)",
+    "  --store-prompts                   Privacy: opt in to storing prompt text (stamped on policy)",
+    "  --redact-allowlist <path>         JSON allowlist file for redaction: [{name, pattern}]",
     "  --version, -v                     Print package identity",
     "  --help, -h                        Print this help",
     "",
-    "More commands (doctor) land in later steps.",
+    "Privacy: prompts are hashed (sha256), never stored. `mr doctor` proves",
+    "ingest and report made zero outbound network calls.",
   ].join("\n");
 }
 
@@ -546,6 +578,75 @@ async function resolveTable(tablePath: string | undefined): Promise<PricingTable
     throw new Error(`mr: pricing table not found at ${tablePath}`);
   }
   return DEFAULT_PRICING_TABLE;
+}
+
+/**
+ * Resolves the prompt-storage policy from the privacy flags.
+ *
+ * Default (no flags): store_prompts = false — prompts are hashed, never
+ * stored. --no-store-prompts makes the default explicit. --store-prompts is
+ * the opt-in that stamps policy.store_prompts = true. The two flags are
+ * mutually exclusive.
+ */
+function resolveStorePrompts(parsed: ParsedArgs): boolean {
+  if (parsed.noStorePrompts && parsed.storePrompts) {
+    throw new Error("mr: --no-store-prompts and --store-prompts are mutually exclusive");
+  }
+  return parsed.storePrompts;
+}
+
+/**
+ * Loads a redaction allowlist file: a JSON array of {name, pattern} objects.
+ * Returns undefined when no allowlist was requested. Throws on invalid files.
+ */
+async function loadRedactionAllowlist(path: string | undefined): Promise<RedactionRule[] | undefined> {
+  if (path === undefined) return undefined;
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    const message = code === "ENOENT" ? `allowlist not found: ${path}` : `cannot read ${path}: ${err instanceof Error ? err.message : String(err)}`;
+    throw new Error(`mr: ${message}`);
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`mr: invalid allowlist ${path}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!Array.isArray(value)) {
+    throw new Error(`mr: allowlist ${path} must be a JSON array of {name, pattern} objects`);
+  }
+  const rules: RedactionRule[] = [];
+  value.forEach((entry, index) => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      throw new Error(`mr: allowlist ${path} entry ${index} must be an object`);
+    }
+    const rec = entry as Record<string, unknown>;
+    const name = typeof rec["name"] === "string" ? rec["name"] : `rule-${index}`;
+    const pattern = typeof rec["pattern"] === "string" ? rec["pattern"] : null;
+    if (pattern === null) {
+      throw new Error(`mr: allowlist ${path} entry ${index} needs a "pattern" string`);
+    }
+    let regex: RegExp;
+    try {
+      regex = new RegExp(pattern);
+    } catch (err) {
+      throw new Error(`mr: allowlist ${path} entry ${index} has an invalid pattern: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    rules.push({ name, pattern: regex });
+  });
+  return rules;
+}
+
+/**
+ * Applies allowlist redaction to receipt drafts (free-text fields only).
+ * With no allowlist configured, the built-in default allowlist is used.
+ */
+function applyRedaction(drafts: ReceiptDraft[], allowlist: readonly RedactionRule[] | undefined): ReceiptDraft[] {
+  const rules = allowlist ?? DEFAULT_REDACTION_ALLOWLIST;
+  return drafts.map((draft) => redactReceipt(draft, rules));
 }
 
 /** Collects provider/model pairs used in the ledger, for `price check`. */
@@ -649,6 +750,16 @@ async function runIngest(parsed: ParsedArgs): Promise<number> {
     return 1;
   }
 
+  let allowlist: readonly RedactionRule[] | undefined;
+  let storePrompts: boolean;
+  try {
+    allowlist = await loadRedactionAllowlist(parsed.redactAllowlist);
+    storePrompts = resolveStorePrompts(parsed);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+
   const on = new Date().toISOString().slice(0, 10);
   const allReceipts: ReceiptDraft[] = [];
   let totalLines = 0;
@@ -679,7 +790,14 @@ async function runIngest(parsed: ParsedArgs): Promise<number> {
     const result = adapter.ingest(content, { pricingTable: table, pricingOn: on });
     totalLines += result.linesSeen;
     totalIssues += result.issues.length;
-    allReceipts.push(...result.receipts);
+    // Privacy: prompt text found in the log is hashed by the adapter and
+    // never stored; the policy is stamped from the CLI flags, and any
+    // free-text field is allowlist-redacted before it reaches the ledger.
+    const drafts = result.receipts.map((draft) => ({
+      ...draft,
+      policy: { ...draft.policy, store_prompts: storePrompts },
+    }));
+    allReceipts.push(...applyRedaction(drafts, allowlist));
     perFile.push({ path, agent: result.agent, count: result.receipts.length, issues: result.issues.length });
 
     for (const issue of result.issues) {
@@ -742,11 +860,23 @@ async function runEmit(parsed: ParsedArgs): Promise<number> {
     return 1;
   }
 
+  let storePrompts: boolean;
+  let allowlist: readonly RedactionRule[] | undefined;
+  try {
+    storePrompts = resolveStorePrompts(parsed);
+    allowlist = await loadRedactionAllowlist(parsed.redactAllowlist);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+
   let result;
   try {
     result = emitFromText(text, {
       pricingTable: table,
-      storePrompts: false,
+      // Privacy by default: prompt text is hashed, never stored. The flag
+      // only controls the policy stamp; emit never keeps prompt text anyway.
+      storePrompts,
     });
   } catch (err) {
     if (err instanceof EmitError) {
@@ -757,8 +887,12 @@ async function runEmit(parsed: ParsedArgs): Promise<number> {
     return 1;
   }
 
-  // Stamp the requested agent onto every draft.
-  const drafts = result.receipts.map((draft) => ({ ...draft, agent: parsed.emitAgent }));
+  // Stamp the requested agent onto every draft, then apply allowlist
+  // redaction to free-text fields (privacy: only allowlisted text survives).
+  const drafts = applyRedaction(
+    result.receipts.map((draft) => ({ ...draft, agent: parsed.emitAgent })),
+    allowlist,
+  );
 
   for (const issue of result.issues) {
     const where = issue.index !== null ? `payload ${issue.index}` : "payload";
@@ -1250,6 +1384,68 @@ async function runReport(parsed: ParsedArgs): Promise<number> {
   return 0;
 }
 
+/**
+ * `mr doctor`: proves the privacy guarantees.
+ *
+ * Installs a network guard around an ingest + report cycle (the operations
+ * that touch user data), asserts zero outbound network calls were made, and
+ * scans the ledger for raw prompt text. Exit code 0 when all checks pass,
+ * 2 when any fails.
+ */
+async function runDoctor(parsed: ParsedArgs): Promise<number> {
+  let allowlist: readonly RedactionRule[] | undefined;
+  try {
+    allowlist = await loadRedactionAllowlist(parsed.redactAllowlist);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+
+  const extraChecks: DoctorCheck[] = [];
+  if (parsed.redactAllowlist !== undefined) {
+    extraChecks.push({
+      id: "redaction_allowlist",
+      ok: true,
+      detail: allowlist !== undefined ? `${allowlist.length} allowlist rule(s) loaded from ${parsed.redactAllowlist}` : "allowlist loaded",
+    });
+  }
+
+  let report;
+  try {
+    report = await runPrivacyDoctor({
+      ledgerPath: parsed.ledgerPath,
+      extraChecks,
+      run: async () => {
+        // Ingest cycle: read every log the user points at through the
+        // adapters (pure, offline) under the network guard.
+        for (const path of parsed.paths) {
+          const content = await readFile(path, "utf8");
+          const adapter = parsed.adapter !== undefined ? ADAPTERS.find((a) => a.id === parsed.adapter) : detectAdapter(content);
+          if (adapter === undefined || adapter === null) {
+            throw new Error(`no adapter for ${path}`);
+          }
+          adapter.ingest(content, {});
+        }
+        // Report cycle: read the ledger and render the dashboard in memory.
+        if (existsSync(parsed.ledgerPath)) {
+          const lines = await readLedger(parsed.ledgerPath);
+          const receipts: Receipt[] = [];
+          for (const line of lines) {
+            if (line.status === "valid" && line.receipt !== undefined) receipts.push(line.receipt);
+          }
+          generateDashboard({ receipts, scorecards: [], skippedLines: 0 });
+        }
+      },
+    });
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+
+  console.log(formatDoctorReport(report));
+  return report.ok ? 0 : 2;
+}
+
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
 
@@ -1300,6 +1496,8 @@ async function main(): Promise<number> {
       return runReport(parsed);
     case "why":
       return runWhy(parsed);
+    case "doctor":
+      return runDoctor(parsed);
     default:
       console.error(`mr: unknown command "${parsed.command}" (commands land in later steps)`);
       return 1;

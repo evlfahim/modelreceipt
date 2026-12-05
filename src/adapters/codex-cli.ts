@@ -33,6 +33,7 @@ import {
   parseJsonLine,
   parseTimestamp,
   priceDraft,
+  resolvePromptHash,
   splitLines,
   toIsoUtc,
   toNonEmptyString,
@@ -82,6 +83,24 @@ function usageToTokens(usage: TokenUsage): TokenSplit {
   return tokens;
 }
 
+/**
+ * Extracts the text of a Codex user message payload.
+ * Content is an array of blocks; input_text blocks contribute their "text".
+ * Returns null when there is no usable text.
+ */
+function userPromptText(payload: Record<string, unknown>): string | null {
+  const content = payload["content"];
+  if (!Array.isArray(content)) return null;
+  const parts: string[] = [];
+  for (const block of content) {
+    if (typeof block === "object" && block !== null && !Array.isArray(block)) {
+      const text = (block as Record<string, unknown>)["text"];
+      if (typeof text === "string" && text.trim() !== "") parts.push(text);
+    }
+  }
+  return parts.length > 0 ? parts.join("\n") : null;
+}
+
 function subtractUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
   return {
     input_tokens: Math.max(0, a.input_tokens - b.input_tokens),
@@ -105,6 +124,9 @@ export function ingestCodexCli(content: string, options: AdapterOptions = {}): I
   let lastTotal: TokenUsage | null = null;
   let lastEventTs: Date | null = null;
   let eventIndex = 0;
+  // Privacy: the most recent user prompt is hashed onto receipts, never
+  // stored. Reset per session_meta boundary.
+  let lastPromptText: string | null = null;
 
   lines.forEach((raw, index) => {
     const lineNo = index + 1;
@@ -125,6 +147,15 @@ export function ingestCodexCli(content: string, options: AdapterOptions = {}): I
     if (type === "session_meta" && payload !== null) {
       sessionId = toNonEmptyString(payload["id"]) ?? sessionId;
       requestedModel = toNonEmptyString(payload["model"]) ?? requestedModel;
+      lastPromptText = null;
+      return;
+    }
+
+    if (type === "response_item" && payload !== null) {
+      if (toNonEmptyString(payload["type"]) === "message" && toNonEmptyString(payload["role"]) === "user") {
+        const text = userPromptText(payload);
+        if (text !== null) lastPromptText = text;
+      }
       return;
     }
 
@@ -200,7 +231,12 @@ export function ingestCodexCli(content: string, options: AdapterOptions = {}): I
       fallbacks: [],
       outcome: unknownOutcome(latencyMs),
       policy: defaultPolicy(),
-      prompt_hash: null,
+      // Privacy: the user prompt is hashed, never stored. An explicit
+      // options.promptHash wins over the log-derived prompt text.
+      prompt_hash: resolvePromptHash({
+        ...(options.promptHash !== undefined ? { promptHash: options.promptHash } : {}),
+        promptText: lastPromptText,
+      }),
       git_sha: null,
     };
 

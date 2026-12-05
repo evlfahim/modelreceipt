@@ -38,6 +38,12 @@ export interface AdapterOptions {
   pricingTable?: import("../core/pricing.js").PricingTable;
   /** Date (YYYY-MM-DD) used for the pricing effective check. Defaults to today, UTC. */
   pricingOn?: string;
+  /**
+   * Explicit prompt hash (sha256 hex) stamped onto every receipt from this
+   * ingest. Takes precedence over hashing prompt text found in the log.
+   * Privacy: adapters never store prompt text — only this hash.
+   */
+  promptHash?: string | null;
 }
 
 /** What an adapter produced from one log. */
@@ -164,6 +170,27 @@ export function unknownOutcome(wallTimeMs: number): Outcome {
 /** Builds the default privacy policy for ingested receipts. */
 export function defaultPolicy(): Policy {
   return { store_prompts: false, budget_cap_usd: null };
+}
+
+/** A 64-char lowercase sha256 hex string. */
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Resolves the prompt_hash for an ingested receipt.
+ *
+ * Privacy by default: prompt text found in a session log is hashed, never
+ * stored. An explicit `options.promptHash` (a valid sha256 hex string) wins;
+ * otherwise `promptText` is hashed. Returns null when there is nothing to
+ * hash or the explicit hash is malformed.
+ */
+export function resolvePromptHash(
+  options: { promptHash?: string | null; promptText?: string | null },
+): string | null {
+  const explicit = options.promptHash;
+  if (typeof explicit === "string" && SHA256_HEX_RE.test(explicit)) return explicit;
+  const text = options.promptText;
+  if (typeof text === "string" && text.trim() !== "") return sha256Hex(text);
+  return null;
 }
 
 /**

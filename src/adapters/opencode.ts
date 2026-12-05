@@ -32,6 +32,7 @@ import {
   parseJsonLine,
   parseTimestamp,
   priceDraft,
+  resolvePromptHash,
   splitLines,
   toIsoUtc,
   toNonEmptyString,
@@ -47,6 +48,11 @@ interface OpenCodeMessage {
   sessionId: string;
   provider: string;
   model: string;
+  /**
+   * Text of the most recent user message in the same session, when the log
+   * carries one. Hashed onto the receipt's prompt_hash, never stored.
+   */
+  promptText: string | null;
   tokens: {
     input: number;
     output: number;
@@ -54,6 +60,28 @@ interface OpenCodeMessage {
     cacheRead: number;
     cacheWrite: number;
   };
+}
+
+/**
+ * Extracts the text of an OpenCode user message. The text lives under
+ * "text", "content" (string) or a "parts" array with text parts.
+ * Returns null when there is no usable text.
+ */
+function messageText(info: Record<string, unknown>): string | null {
+  const direct = toNonEmptyString(info["text"]) ?? toNonEmptyString(info["content"]);
+  if (direct !== null) return direct;
+  const parts = info["parts"];
+  if (Array.isArray(parts)) {
+    const texts: string[] = [];
+    for (const part of parts) {
+      if (typeof part === "object" && part !== null && !Array.isArray(part)) {
+        const text = (part as Record<string, unknown>)["text"];
+        if (typeof text === "string" && text.trim() !== "") texts.push(text);
+      }
+    }
+    if (texts.length > 0) return texts.join("\n");
+  }
+  return null;
 }
 
 function isAssistantMessage(record: Record<string, unknown>): boolean {
@@ -100,6 +128,7 @@ function readMessage(record: Record<string, unknown>, lineNo: number): OpenCodeM
     sessionId: toNonEmptyString(info["sessionID"]) ?? toNonEmptyString(info["session_id"]) ?? "opencode",
     provider,
     model,
+    promptText: null,
     tokens: {
       input: toTokenCount(tokensRec["input"]),
       output: toTokenCount(tokensRec["output"]),
@@ -149,13 +178,28 @@ export function ingestOpenCode(content: string, options: AdapterOptions = {}): I
   }
 
   const messages: OpenCodeMessage[] = [];
+  // Privacy: the most recent user prompt per session is hashed onto the
+  // assistant receipts, never stored.
+  const lastPromptBySession = new Map<string, string>();
   for (const { record, line } of records) {
-    if (!isAssistantMessage(record)) continue;
+    if (!isAssistantMessage(record)) {
+      const info =
+        typeof record["info"] === "object" && record["info"] !== null
+          ? (record["info"] as Record<string, unknown>)
+          : record;
+      if (toNonEmptyString(info["role"]) === "user") {
+        const sessionId = toNonEmptyString(info["sessionID"]) ?? toNonEmptyString(info["session_id"]) ?? "opencode";
+        const text = messageText(info);
+        if (text !== null) lastPromptBySession.set(sessionId, text);
+      }
+      continue;
+    }
     const message = readMessage(record, line);
     if (message === null) {
       issues.push({ line, code: "missing_model", message: "assistant message has no model" });
       continue;
     }
+    message.promptText = lastPromptBySession.get(message.sessionId) ?? null;
     messages.push(message);
   }
 
@@ -209,7 +253,12 @@ export function ingestOpenCode(content: string, options: AdapterOptions = {}): I
       fallbacks: [],
       outcome: unknownOutcome(latencyMs),
       policy: defaultPolicy(),
-      prompt_hash: null,
+      // Privacy: the user prompt is hashed, never stored. An explicit
+      // options.promptHash wins over the log-derived prompt text.
+      prompt_hash: resolvePromptHash({
+        ...(options.promptHash !== undefined ? { promptHash: options.promptHash } : {}),
+        promptText: message.promptText,
+      }),
       git_sha: null,
     };
 

@@ -34,6 +34,7 @@ import {
   parseTimestamp,
   priceDraft,
   randomId,
+  resolvePromptHash,
   sha256Hex,
   splitLines,
   toCount,
@@ -61,6 +62,30 @@ interface AssistantTurn {
 }
 
 /**
+ * Extracts the text of a Claude Code user line's message content.
+ * Content is either a plain string or an array of content blocks; text
+ * blocks contribute their "text" field. Returns null when there is no
+ * usable text (tool results, images, ...).
+ */
+function userPromptText(record: Record<string, unknown>): string | null {
+  const message = record["message"];
+  if (typeof message !== "object" || message === null || Array.isArray(message)) return null;
+  const content = (message as Record<string, unknown>)["content"];
+  if (typeof content === "string") return content.trim() === "" ? null : content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      if (typeof block === "object" && block !== null && !Array.isArray(block)) {
+        const text = (block as Record<string, unknown>)["text"];
+        if (typeof text === "string" && text.trim() !== "") parts.push(text);
+      }
+    }
+    return parts.length > 0 ? parts.join("\n") : null;
+  }
+  return null;
+}
+
+/**
  * Normalises a Claude Code session log (JSONL) into receipt drafts.
  */
 export function ingestClaudeCode(content: string, options: AdapterOptions = {}): IngestResult {
@@ -68,8 +93,11 @@ export function ingestClaudeCode(content: string, options: AdapterOptions = {}):
   const issues: IngestIssue[] = [];
   const drafts: ReceiptDraft[] = [];
 
-  // First pass: collect assistant turns with their usage.
+  // First pass: collect assistant turns with their usage. User lines are
+  // tracked too: the most recent user prompt per session becomes the
+  // receipt's prompt_hash (hashed, never stored — privacy by default).
   const turns: AssistantTurn[] = [];
+  const lastPromptBySession = new Map<string, string>();
   lines.forEach((raw, index) => {
     const lineNo = index + 1;
     if (raw.trim() === "") return;
@@ -79,6 +107,12 @@ export function ingestClaudeCode(content: string, options: AdapterOptions = {}):
       return;
     }
     const type = toNonEmptyString(record["type"]);
+    if (type === "user") {
+      const sessionId = toNonEmptyString(record["sessionId"]) ?? `line-${lineNo}`;
+      const text = userPromptText(record);
+      if (text !== null) lastPromptBySession.set(sessionId, text);
+      return;
+    }
     if (type !== "assistant") return;
 
     const ts = parseTimestamp(record["timestamp"]);
@@ -159,7 +193,12 @@ export function ingestClaudeCode(content: string, options: AdapterOptions = {}):
       fallbacks: [],
       outcome: unknownOutcome(latencyMs),
       policy: defaultPolicy(),
-      prompt_hash: null,
+      // Privacy: the user prompt is hashed, never stored. An explicit
+      // options.promptHash wins over the log-derived prompt text.
+      prompt_hash: resolvePromptHash({
+        ...(options.promptHash !== undefined ? { promptHash: options.promptHash } : {}),
+        promptText: lastPromptBySession.get(turn.sessionId) ?? null,
+      }),
       git_sha: null,
     };
 

@@ -247,3 +247,26 @@ export type {
   ReportSummary,
   SilentSwitchEntry,
 } from "./report.js";
+
+export {
+  DEFAULT_REDACTION_ALLOWLIST,
+  createNetworkGuard,
+  formatDoctorReport,
+  hashPrompt,
+  isAllowlisted,
+  redactAllowlisted,
+  redactReceipt,
+  runDoctor,
+  scanLedgerForPromptText,
+  stripPromptText,
+} from "./privacy.js";
+
+export type {
+  DoctorCheck,
+  DoctorReport,
+  DoctorRunOptions,
+  LedgerScanResult,
+  NetworkAttempt,
+  NetworkGuard,
+  RedactionRule,
+} from "./privacy.js";
