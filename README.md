@@ -108,6 +108,58 @@ node dist/src/cli/mr.js ingest log.jsonl --adapter codex-cli            # force 
 
 `mr ingest` appends normalised receipts through the ledger (atomic, schema-stamped, validated), so `mr verify` passes on the result. Committed fixture logs live in `fixtures/logs/`.
 
+## Cursor hook & `mr emit`
+
+`mr emit` is the generic stdin API: it reads one or more JSON payloads from stdin (a single object, an array, or JSONL), normalises each into a receipt draft and appends them through the ledger. The payload is deliberately forgiving:
+
+```json
+{
+  "provider": "openai",
+  "model": "gpt-5",
+  "actual_model": "gpt-5",
+  "tokens": { "prompt_tokens": 100, "completion_tokens": 50, "cached_tokens": 20 },
+  "prompt": "the raw prompt (hashed, never stored)",
+  "latency_ms": 1200,
+  "ttft_ms": 300,
+  "retries": 0
+}
+```
+
+`model` is required; `provider` is derived from the model id when absent (`claude*` → anthropic, `gpt*`/`o*` → openai). Token fields are mapped from either the receipt split (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `reasoning_tokens`, `output_tokens`) or OpenAI-style usage (`prompt_tokens`, `completion_tokens`, `cached_tokens`). Cost is computed locally against the pricing table; unknown models keep `cost_usd: 0` and an `unknown_model` issue instead of failing. Prompts are sha256-hashed into `prompt_hash` and never stored.
+
+```bash
+echo '{"model":"gpt-5","tokens":{"prompt_tokens":100,"completion_tokens":50}}' \
+  | node dist/src/cli/mr.js emit --agent my-script
+node dist/src/cli/mr.js emit --dry-run < payloads.jsonl   # count only, no writes
+```
+
+The Cursor hook (`scripts/cursor-hook.mjs`) wraps this: it receives Cursor's `afterChatCompletion` event on stdin, normalises Cursor's token fields onto the receipt split, stamps `agent: "cursor"`, and pipes the result into `mr emit`. Wire it in Cursor's hooks config (Settings → Features → Hooks, or `.cursor/hooks.json`):
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "afterChatCompletion": [
+      { "command": "node /path/to/modelreceipt/scripts/cursor-hook.mjs" }
+    ]
+  }
+}
+```
+
+It can also run standalone: `cat cursor-event.json | node scripts/cursor-hook.mjs [--mr <path>] [--ledger <path>]`. The script has zero runtime dependencies, never touches the network itself, and locates the built CLI next to the repo (falling back to `mr` on PATH).
+
+## Local OpenAI-compatible proxy
+
+`mr proxy` runs a recording proxy on localhost: point any OpenAI SDK or agent at it (`baseURL = http://127.0.0.1:8787/v1`) and every `/v1/chat/completions` call it forwards — streaming and non-streaming — gets a receipt appended to the ledger before the response reaches the client. No paid service is in the loop: the proxy only forwards to the upstream you name.
+
+```bash
+node dist/src/cli/mr.js proxy --port 8787 --upstream https://api.openai.com
+# then, e.g. with the OpenAI SDK:
+#   client = OpenAI(baseURL="http://127.0.0.1:8787/v1", api_key=...)
+```
+
+Flags: `--port <n>` (default 8787), `--upstream <url>` (default `https://api.openai.com`), plus the usual `--ledger` / `--table`. `GET /_mr/stats` returns a JSON snapshot (calls forwarded, receipts recorded, total cost, recent calls) and `GET /_mr/health` a liveness ping. The proxy shuts down cleanly on SIGINT/SIGTERM and prints a final summary.
+
 ## Layout
 
 ```
