@@ -1,9 +1,9 @@
 /**
- * modelreceipt-core placeholder entry point.
+ * modelreceipt-core entry point.
  *
- * The real core (ledger, pricing, cost engine, adapters, outcome capture,
- * bench) lands in later steps. This module exists so the build has a
- * compilable surface and the placeholder test has something to assert on.
+ * The ledger, pricing, cost engine, adapters, outcome capture and bench
+ * land in later steps. This module currently exposes the receipt schema and
+ * its hand-rolled validator.
  */
 
 export const PACKAGE_NAME = "modelreceipt-core";
@@ -18,3 +18,23 @@ export const SCHEMA_VERSION = 1;
 export function coreIdentity(): string {
   return `${PACKAGE_NAME}@schema-v${SCHEMA_VERSION}`;
 }
+
+export {
+  RECEIPT_SCHEMA_VERSION,
+  SchemaValidationError,
+  parseReceipt,
+  validateReceipt,
+} from "./schema.js";
+
+export type {
+  GitDiffStats,
+  IssueSeverity,
+  Outcome,
+  OutcomeStatus,
+  Policy,
+  Receipt,
+  TestSummary,
+  TokenSplit,
+  ValidationIssue,
+  ValidationResult,
+} from "./schema.js";

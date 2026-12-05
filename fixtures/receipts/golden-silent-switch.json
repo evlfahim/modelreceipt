@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "id": "3f2a9c1e-8b4d-4e6a-9c2f-1d7e5b8a0c34",
+  "ts": "2026-12-05T19:30:00.000Z",
+  "run_id": "run-20261205-193000-a1b2c3",
+  "agent": "mr-proxy",
+  "provider": "openai",
+  "requested_model": "gpt-4o",
+  "actual_model": "gpt-4o-mini",
+  "tokens": {
+    "fresh_input": 0,
+    "cache_read_input": 0,
+    "cache_write_input": 0,
+    "reasoning": 0,
+    "output": 0
+  },
+  "cost_usd": 0,
+  "price_table_version": "2026.12.01",
+  "latency_ms": 0,
+  "ttft_ms": null,
+  "retries": 2,
+  "fallbacks": ["gpt-4o-mini"],
+  "outcome": {
+    "status": "failure",
+    "exit_code": 1,
+    "wall_time_ms": 1200,
+    "tests": null,
+    "git_diff": null
+  },
+  "policy": {
+    "store_prompts": false,
+    "budget_cap_usd": null
+  },
+  "prompt_hash": null,
+  "git_sha": null
+}
