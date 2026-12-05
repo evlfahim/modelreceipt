@@ -61,7 +61,7 @@ describe("mr CLI", () => {
     });
 
     it("rejects --ledger without a value", () => {
-      expect(() => parseArgs(["verify", "--ledger"])).toThrow(/requires a path/);
+      expect(() => parseArgs(["verify", "--ledger"])).toThrow(/requires a value/);
     });
 
     it("handles --help", () => {
@@ -132,6 +132,183 @@ describe("mr CLI", () => {
       const res = runCli(["--help"]);
       expect(res.status).toBe(0);
       expect(res.stdout).toContain("Usage: mr");
+    });
+
+    describe("mr price (end-to-end)", () => {
+      it("looks up a bundled model by default", () => {
+        const res = runCli(["price", "claude-sonnet-4-5"]);
+        expect(res.status).toBe(0);
+        expect(res.stdout).toContain("anthropic/claude-sonnet-4-5");
+        expect(res.stdout).toContain("$3 / Mtok");
+        expect(res.stdout).toContain("in effect today:  yes");
+      });
+
+      it("looks up with an explicit provider", () => {
+        const res = runCli(["price", "gpt-5", "--provider", "openai"]);
+        expect(res.status).toBe(0);
+        expect(res.stdout).toContain("openai/gpt-5");
+      });
+
+      it("exits 1 for an unknown model", () => {
+        const res = runCli(["price", "mystery-model-9000"]);
+        expect(res.status).toBe(1);
+        expect(res.stderr).toContain("no pricing entry");
+      });
+
+      it("exits 1 when the provider does not match", () => {
+        const res = runCli(["price", "claude-sonnet-4-5", "--provider", "openai"]);
+        expect(res.status).toBe(1);
+      });
+
+      it("exits 1 when no model is given", () => {
+        const res = runCli(["price"]);
+        expect(res.status).toBe(1);
+        expect(res.stderr).toContain("missing model");
+      });
+
+      it("prefers a local override table when present", async () => {
+        const dir = await mkdtemp(join(tmpdir(), "mr-price-test-"));
+        try {
+          const tablePath = join(dir, "providers.json");
+          await writeFile(
+            tablePath,
+            JSON.stringify({
+              version: "2026.11.11",
+              updated_at: "2026-11-11",
+              providers: {
+                acme: {
+                  display_name: "Acme",
+                  models: {
+                    "acme-1": {
+                      input_per_mtok: 7,
+                      output_per_mtok: 21,
+                      cache_read_multiplier: 0.5,
+                      cache_write_multiplier: 2,
+                      reasoning_per_mtok: null,
+                      effective_from: "2026-01-01",
+                      effective_until: null,
+                      notes: null,
+                    },
+                  },
+                },
+              },
+            }),
+            "utf8",
+          );
+          const res = runCli(["price", "acme-1", "--table", tablePath]);
+          expect(res.status).toBe(0);
+          expect(res.stdout).toContain("acme/acme-1");
+          expect(res.stdout).toContain("$7 / Mtok");
+          expect(res.stdout).toContain("table 2026.11.11");
+        } finally {
+          await rm(dir, { recursive: true, force: true });
+        }
+      });
+
+      it("exits 1 for a missing explicit table", () => {
+        const res = runCli(["price", "gpt-5", "--table", "/nonexistent/providers.json"]);
+        expect(res.status).toBe(1);
+        expect(res.stderr).toContain("not found");
+      });
+
+      it("price check passes on the bundled table", () => {
+        const res = runCli(["price", "check"]);
+        expect(res.status).toBe(0);
+        expect(res.stdout).toContain("OK");
+      });
+
+      it("price check flags a stale entry and a missing used model", async () => {
+        const dir = await mkdtemp(join(tmpdir(), "mr-price-check-"));
+        try {
+          const tablePath = join(dir, "providers.json");
+          await writeFile(
+            tablePath,
+            JSON.stringify({
+              version: "2026.01.01",
+              updated_at: "2025-01-01",
+              providers: {
+                anthropic: {
+                  display_name: null,
+                  models: {
+                    "claude-sonnet-4-5": {
+                      input_per_mtok: 3,
+                      output_per_mtok: 15,
+                      cache_read_multiplier: 0.1,
+                      cache_write_multiplier: 1.25,
+                      reasoning_per_mtok: null,
+                      effective_from: "2025-09-29",
+                      effective_until: "2026-06-01",
+                      notes: null,
+                    },
+                  },
+                },
+              },
+            }),
+            "utf8",
+          );
+          const ledgerPath = join(dir, "receipts.jsonl");
+          await writeFile(
+            ledgerPath,
+            `${JSON.stringify(makeReceipt({ provider: "openai", requested_model: "gpt-5", actual_model: "gpt-5" }))}\n`,
+            "utf8",
+          );
+          const res = runCli([
+            "price",
+            "check",
+            "--table",
+            tablePath,
+            "--ledger",
+            ledgerPath,
+            "--now",
+            "2026-12-05",
+          ]);
+          expect(res.status).toBe(2);
+          expect(res.stdout).toContain("FAIL");
+          expect(res.stdout).toContain("[stale_entry]");
+          expect(res.stdout).toContain("[stale_table]");
+          expect(res.stdout).toContain("[missing_entry]");
+          expect(res.stdout).toContain("openai");
+        } finally {
+          await rm(dir, { recursive: true, force: true });
+        }
+      });
+
+      it("price check exits 0 for a healthy custom table", async () => {
+        const dir = await mkdtemp(join(tmpdir(), "mr-price-ok-"));
+        try {
+          const tablePath = join(dir, "providers.json");
+          await writeFile(
+            tablePath,
+            JSON.stringify({
+              version: "2026.12.01",
+              updated_at: "2026-12-01",
+              providers: {
+                acme: {
+                  display_name: null,
+                  models: {
+                    "acme-1": {
+                      input_per_mtok: 7,
+                      output_per_mtok: 21,
+                      cache_read_multiplier: 0.5,
+                      cache_write_multiplier: 2,
+                      reasoning_per_mtok: null,
+                      effective_from: "2026-01-01",
+                      effective_until: null,
+                      notes: null,
+                    },
+                  },
+                },
+              },
+            }),
+            "utf8",
+          );
+          const res = runCli(["price", "check", "--table", tablePath, "--now", "2026-12-05"]);
+          expect(res.status).toBe(0);
+          expect(res.stdout).toContain("OK");
+        } finally {
+          await rm(dir, { recursive: true, force: true });
+        }
+      });
     });
 
     it("the ledger file written by append is valid JSONL on disk", async () => {

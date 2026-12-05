@@ -29,6 +29,48 @@ Defined in `src/core/schema.ts`, exported from `modelreceipt-core`:
 
 API: `validateReceipt(unknown): { ok, issues }` (structured issues with path/code/severity; unknown fields are warnings for forward compatibility) and `parseReceipt(unknown): Receipt` (throws `SchemaValidationError`). Golden fixtures live in `fixtures/receipts/`.
 
+## Pricing table
+
+Versioned local pricing table (`src/core/pricing.ts` + bundled data in `src/core/pricing-data.ts`): provider → model → $/Mtok with cache read/write multipliers and effective dates. Cost is always computed locally and stamped with the table version so any number can be recomputed later.
+
+Table shape:
+
+```json
+{
+  "version": "2026.12.01",
+  "updated_at": "2026-12-01",
+  "providers": {
+    "anthropic": {
+      "display_name": "Anthropic",
+      "models": {
+        "claude-sonnet-4-5": {
+          "input_per_mtok": 3,
+          "output_per_mtok": 15,
+          "cache_read_multiplier": 0.1,
+          "cache_write_multiplier": 1.25,
+          "reasoning_per_mtok": null,
+          "effective_from": "2025-09-29",
+          "effective_until": null,
+          "notes": null
+        }
+      }
+    }
+  }
+}
+```
+
+- `reasoning_per_mtok: null` means reasoning tokens are billed at the output rate.
+- The CLI resolves the table as: `--table <path>` → `.modelreceipt/providers.json` (your override) → bundled default.
+- Core API: `parsePricingTable`, `validatePricingTable`, `loadPricingTable`, `lookupModel`, `findModelAcrossProviders`, `isEffectiveOn`, `checkPricingTable` — all path-free; the caller injects content or path.
+
+```bash
+node dist/src/cli/mr.js price claude-sonnet-4-5          # look up a model (searches all providers)
+node dist/src/cli/mr.js price gpt-5 --provider openai    # restrict to one provider
+node dist/src/cli/mr.js price check                      # offline health check of the table
+```
+
+`mr price check` flags, fully offline: `stale_entry` (effective_until passed), `not_yet_effective`, `stale_table` (updated_at older than `--stale-days`, default 90) and `missing_entry` for provider/model pairs seen in the ledger but absent from the table. Exit 0 when healthy, 2 when issues are found.
+
 ## Layout
 
 ```

@@ -51,3 +51,30 @@ export {
 } from "./ledger.js";
 
 export type { LedgerLine, LineStatus, VerifyReport } from "./ledger.js";
+
+export {
+  PricingTableError,
+  checkPricingTable,
+  findModelAcrossProviders,
+  formatCheckReport,
+  formatPriceLookup,
+  isEffectiveOn,
+  loadPricingTable,
+  lookupModel,
+  lookupModelEffective,
+  parsePricingTable,
+  validatePricingTable,
+} from "./pricing.js";
+
+export type {
+  CheckOptions,
+  ModelLookup,
+  ModelPricing,
+  PricingCheckCode,
+  PricingCheckIssue,
+  PricingCheckReport,
+  PricingTable,
+  ProviderPricing,
+} from "./pricing.js";
+
+export { DEFAULT_PRICING_TABLE } from "./pricing-data.js";
