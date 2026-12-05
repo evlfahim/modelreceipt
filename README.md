@@ -177,6 +177,34 @@ What it captures:
 
 Flags: `--tests <cmd>`, `--model <id>` (model stamped onto the receipt; default `unmodelled`), plus the usual `--ledger` / `--table`. The core API (`captureOutcome` in `modelreceipt-core`) is injectable — command runner, git runner, ids and clock — so it is fully testable without spawning processes.
 
+## "Why it cost this": `mr why`
+
+`mr why` reads the ledger and explains surprising numbers with plain-language lines, one per heuristic that fires:
+
+```bash
+node dist/src/cli/mr.js why --ledger .modelreceipt/receipts.jsonl
+```
+
+```
+mr why: receipts.jsonl
+  receipts: 2 examined, 4 explanation(s)
+  [silent_switch] bbbb (run-2): Silent switch: requested claude-opus-4-6 but the provider served claude-sonnet-4-5 — cost is priced at what you actually got, not what you asked for.
+  [retry] bbbb (run-2): Retried 2 times before the run finished — retries add latency and can re-bill input tokens.
+  [fallback] bbbb (run-2): Fell back after failures (claude-opus-4-6 -> claude-sonnet-4-5) — the last model in the chain (claude-sonnet-4-5) served this run.
+  [cache_rewrite_after_idle_gap] bbbb (run-2): Cache expired after a 12m idle gap: 800 tokens were re-written to cache at the write rate instead of read at the discount.
+```
+
+The heuristics:
+
+| Code | Fires when |
+| --- | --- |
+| `silent_switch` | `requested_model != actual_model` — the provider served a different model than asked for |
+| `retry` | `retries > 0` — attempts were made before the run finished |
+| `fallback` | `fallbacks` is non-empty — the run fell back to other models after failures |
+| `cache_rewrite_after_idle_gap` | a receipt with `cache_write_input > 0` follows a same-provider receipt by more than the idle-gap threshold — the prompt cache expired while idle, so tokens were re-written at the write rate instead of read at the discount |
+
+The idle-gap threshold defaults to 5 minutes (`DEFAULT_IDLE_GAP_MS`); override it with `--idle-gap <ms>`. Corrupt/out-of-schema lines are skipped with a note (run `mr verify` for those). The core API is headless: `explainReceipt`, `explainLedger`, `detectSilentSwitch`, `detectRetries`, `detectFallbacks`, `detectCacheRewriteAfterIdleGap` and `formatExplanations` are exported from `modelreceipt-core` and take receipts in, explanations out — no filesystem, no clock.
+
 ## Layout
 
 ```

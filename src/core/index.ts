@@ -157,6 +157,24 @@ export type {
   RunCommand,
 } from "./run.js";
 
+export {
+  DEFAULT_IDLE_GAP_MS,
+  detectCacheRewriteAfterIdleGap,
+  detectFallbacks,
+  detectRetries,
+  detectSilentSwitch,
+  explainLedger,
+  explainReceipt,
+  formatExplanations,
+  formatGap,
+} from "./explain.js";
+
+export type {
+  Explanation,
+  ExplanationCode,
+  ExplainOptions,
+} from "./explain.js";
+
 export type {
   ProxyCallRecord,
   ProxyFetch,

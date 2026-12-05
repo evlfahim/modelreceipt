@@ -17,7 +17,8 @@ import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
 import { coreIdentity } from "../core/index.js";
-import { appendReceipts, formatVerifyReport, verifyLedger } from "../core/ledger.js";
+import { appendReceipts, formatVerifyReport, readLedger, verifyLedger } from "../core/ledger.js";
+import type { Receipt } from "../core/schema.js";
 import { DEFAULT_PRICING_TABLE } from "../core/pricing-data.js";
 import {
   checkPricingTable,
@@ -31,6 +32,11 @@ import type { PricingTable } from "../core/pricing.js";
 import { emitFromText, EmitError } from "../core/emit.js";
 import { startProxy } from "../core/proxy.js";
 import { captureOutcome } from "../core/run.js";
+import {
+  DEFAULT_IDLE_GAP_MS,
+  explainLedger,
+  formatExplanations,
+} from "../core/explain.js";
 import { ADAPTERS, detectAdapter } from "../adapters/index.js";
 import type { ReceiptDraft } from "../adapters/index.js";
 
@@ -66,6 +72,8 @@ interface ParsedArgs {
   runTests: string | undefined;
   /** For `mr run`: model id stamped onto the receipt (default unmodelled). */
   runModel: string | undefined;
+  /** For `mr why`: idle-gap threshold in ms for the cache-rewrite heuristic. */
+  idleGapMs: number;
   help: boolean;
 }
 
@@ -88,6 +96,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
   let runCommand: string | undefined;
   let runTests: string | undefined;
   let runModel: string | undefined;
+  let idleGapMs = DEFAULT_IDLE_GAP_MS;
 
   const takeValue = (flag: string, i: number): { value: string; next: number } => {
     const value = argv[i + 1];
@@ -188,6 +197,20 @@ export function parseArgs(argv: string[]): ParsedArgs {
       i = next;
     } else if (arg.startsWith("--model=")) {
       runModel = arg.slice("--model=".length);
+    } else if (arg === "--idle-gap") {
+      const { value, next } = takeValue("--idle-gap", i);
+      const n = Number(value);
+      if (!Number.isFinite(n) || n < 0) {
+        throw new Error("mr: --idle-gap requires a non-negative number of milliseconds");
+      }
+      idleGapMs = n;
+      i = next;
+    } else if (arg.startsWith("--idle-gap=")) {
+      const n = Number(arg.slice("--idle-gap=".length));
+      if (!Number.isFinite(n) || n < 0) {
+        throw new Error("mr: --idle-gap requires a non-negative number of milliseconds");
+      }
+      idleGapMs = n;
     } else if (arg === "--") {
       // Everything after `--` is the wrapped command for `mr run`.
       const rest = argv.slice(i + 1).filter((a) => a !== undefined);
@@ -209,7 +232,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
       }
     }
   }
-  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, emitAgent, proxyPort, proxyUpstream, runCommand, runTests, runModel, help };
+  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, emitAgent, proxyPort, proxyUpstream, runCommand, runTests, runModel, idleGapMs, help };
 }
 
 function usage(): string {
@@ -224,6 +247,7 @@ function usage(): string {
     "  emit [--agent <name>]             Normalise JSON payloads from stdin into receipts",
     "  proxy [--port <n>] [options]      Local OpenAI-compatible recording proxy",
     "  run -- <cmd> [options]            Run a command and stamp an outcome receipt",
+    "  why [--ledger <path>]             Explain 'why it cost this' per receipt",
     "",
     "Options:",
     "  --table <path>                    Pricing table (default: .modelreceipt/providers.json, else bundled)",
@@ -237,6 +261,7 @@ function usage(): string {
     "  --upstream <url>                  Upstream base URL for `proxy` (default: https://api.openai.com)",
     "  --tests <cmd>                     Test command for `run`, executed after the main command",
     "  --model <id>                      Model id for `run` receipts (default: unmodelled)",
+    "  --idle-gap <ms>                   Idle-gap threshold for `why` cache-rewrite heuristic (default: 300000)",
     "  --version, -v                     Print package identity",
     "  --help, -h                        Print this help",
     "",
@@ -605,6 +630,43 @@ async function runRun(parsed: ParsedArgs): Promise<number> {
   return outcome.exit_code ?? 1;
 }
 
+async function runWhy(parsed: ParsedArgs): Promise<number> {
+  if (!existsSync(parsed.ledgerPath)) {
+    console.error(`mr why: no ledger at ${parsed.ledgerPath} (nothing to explain yet)`);
+    return 1;
+  }
+  let lines;
+  try {
+    lines = await readLedger(parsed.ledgerPath);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+
+  const receipts: Receipt[] = [];
+  let skipped = 0;
+  for (const line of lines) {
+    if (line.status === "valid" && line.receipt !== undefined) {
+      receipts.push(line.receipt);
+    } else {
+      skipped += 1;
+    }
+  }
+
+  const explanations = explainLedger(receipts, { idleGapMs: parsed.idleGapMs });
+  console.log(`mr why: ${parsed.ledgerPath}`);
+  console.log(`  receipts: ${receipts.length} examined, ${explanations.length} explanation(s)`);
+  if (skipped > 0) {
+    console.log(`  note: ${skipped} corrupt/out-of-schema line(s) skipped (run \`mr verify\`)`);
+  }
+  if (explanations.length > 0) {
+    console.log(formatExplanations(explanations));
+  } else {
+    console.log(formatExplanations([]));
+  }
+  return 0;
+}
+
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
 
@@ -647,6 +709,8 @@ async function main(): Promise<number> {
       return runProxy(parsed);
     case "run":
       return runRun(parsed);
+    case "why":
+      return runWhy(parsed);
     default:
       console.error(`mr: unknown command "${parsed.command}" (commands land in later steps)`);
       return 1;
