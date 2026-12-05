@@ -40,7 +40,7 @@ Core ships as a headless npm package `modelreceipt-core` (ledger, pricing, cost 
 - [x] 5. Implement the cost engine: fresh / cache-read / cache-write / reasoning / output split, currency rounding, price-table version stamping, and unit tests against published Anthropic and OpenAI pricing examples
 - [x] 6. Write the Claude Code, Codex CLI and OpenCode session-log adapters that normalise existing logs into receipts, tested against committed fixture logs (`mr ingest --dry-run` prints counts)
 - [x] 7. Add the Cursor hook and a generic `mr emit` stdin JSON API, then a local OpenAI-compatible proxy (`mr proxy --port 8787`) that records a receipt for every upstream call it forwards
-- [ ] 8. Implement outcome capture: `mr run -- <cmd>` records wall time, exit code, `git diff --shortstat` before/after and an optional `--tests <cmd>`, linking the outcome to the receipt by run_id
+- [x] 8. Implement outcome capture: `mr run -- <cmd>` records wall time, exit code, `git diff --shortstat` before/after and an optional `--tests <cmd>`, linking the outcome to the receipt by run_id
 - [ ] 9. Add silent-switch detection, retry/fallback detection and the cache-rewrite-after-idle-gap heuristic, emitting plain-language 'why it cost this' explanation lines with a test per heuristic
 - [ ] 10. Implement the budget guard: pre-flight cost estimate, per-run / per-session / per-project caps in a config file, and a hard stop that writes an evidence receipt explaining the halt
 - [ ] 11. Build `mr bench --task <file> --models a,b,c` to run the same task hash across a model matrix (mock provider by default, real keys optional) and emit a scorecard plus cost/latency/outcome Pareto frontier

@@ -160,6 +160,23 @@ node dist/src/cli/mr.js proxy --port 8787 --upstream https://api.openai.com
 
 Flags: `--port <n>` (default 8787), `--upstream <url>` (default `https://api.openai.com`), plus the usual `--ledger` / `--table`. `GET /_mr/stats` returns a JSON snapshot (calls forwarded, receipts recorded, total cost, recent calls) and `GET /_mr/health` a liveness ping. The proxy shuts down cleanly on SIGINT/SIGTERM and prints a final summary.
 
+## Outcome capture: `mr run`
+
+`mr run -- <cmd>` wraps any command (typically an AI agent CLI) and stamps one outcome receipt for the run, linked by `run_id`:
+
+```bash
+node dist/src/cli/mr.js run -- npm run build --tests "npm test"
+```
+
+What it captures:
+
+- **Wall time and exit code** of the wrapped command (a signal-killed run is recorded as `aborted`; a failing command is a captured `failure` outcome, and `mr run` propagates the command's exit code to the shell)
+- **`git diff --shortstat` before and after** the command, with the after-stats stamped onto `outcome.git_diff` (null outside a repo or on a clean tree — never an error)
+- **Optional `--tests <cmd>`**, run after the main command; summaries from vitest/jest, pytest and `node --test` are parsed into `outcome.tests` (passed / failed / total), with the command string recorded even when no counts are parseable
+- **`git_sha`** of HEAD at capture time
+
+Flags: `--tests <cmd>`, `--model <id>` (model stamped onto the receipt; default `unmodelled`), plus the usual `--ledger` / `--table`. The core API (`captureOutcome` in `modelreceipt-core`) is injectable — command runner, git runner, ids and clock — so it is fully testable without spawning processes.
+
 ## Layout
 
 ```

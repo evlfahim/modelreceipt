@@ -138,6 +138,25 @@ export {
   usageFromSseStream,
 } from "./proxy.js";
 
+export {
+  RUN_SCHEMA_VERSION,
+  captureGitDiff,
+  captureGitSha,
+  captureOutcome,
+  parseShortstat,
+  parseTestOutput,
+  spawnCommand,
+  spawnGit,
+} from "./run.js";
+
+export type {
+  CaptureOptions,
+  CaptureResult,
+  CommandResult,
+  GitRunner,
+  RunCommand,
+} from "./run.js";
+
 export type {
   ProxyCallRecord,
   ProxyFetch,

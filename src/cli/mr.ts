@@ -30,6 +30,7 @@ import {
 import type { PricingTable } from "../core/pricing.js";
 import { emitFromText, EmitError } from "../core/emit.js";
 import { startProxy } from "../core/proxy.js";
+import { captureOutcome } from "../core/run.js";
 import { ADAPTERS, detectAdapter } from "../adapters/index.js";
 import type { ReceiptDraft } from "../adapters/index.js";
 
@@ -59,6 +60,12 @@ interface ParsedArgs {
   proxyPort: number;
   /** For `mr proxy`: upstream base URL. */
   proxyUpstream: string | undefined;
+  /** For `mr run`: the command to wrap (after `--` or as trailing args). */
+  runCommand: string | undefined;
+  /** For `mr run`: optional test command run after the main command. */
+  runTests: string | undefined;
+  /** For `mr run`: model id stamped onto the receipt (default unmodelled). */
+  runModel: string | undefined;
   help: boolean;
 }
 
@@ -78,6 +85,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
   let emitAgent = "mr-emit";
   let proxyPort = 8787;
   let proxyUpstream: string | undefined;
+  let runCommand: string | undefined;
+  let runTests: string | undefined;
+  let runModel: string | undefined;
 
   const takeValue = (flag: string, i: number): { value: string; next: number } => {
     const value = argv[i + 1];
@@ -166,6 +176,25 @@ export function parseArgs(argv: string[]): ParsedArgs {
       i = next;
     } else if (arg.startsWith("--upstream=")) {
       proxyUpstream = arg.slice("--upstream=".length);
+    } else if (arg === "--tests") {
+      const { value, next } = takeValue("--tests", i);
+      runTests = value;
+      i = next;
+    } else if (arg.startsWith("--tests=")) {
+      runTests = arg.slice("--tests=".length);
+    } else if (arg === "--model") {
+      const { value, next } = takeValue("--model", i);
+      runModel = value;
+      i = next;
+    } else if (arg.startsWith("--model=")) {
+      runModel = arg.slice("--model=".length);
+    } else if (arg === "--") {
+      // Everything after `--` is the wrapped command for `mr run`.
+      const rest = argv.slice(i + 1).filter((a) => a !== undefined);
+      if (rest.length > 0) {
+        runCommand = rest.join(" ");
+      }
+      break;
     } else if (!arg.startsWith("-")) {
       if (command === undefined) {
         command = arg;
@@ -173,10 +202,14 @@ export function parseArgs(argv: string[]): ParsedArgs {
         subcommand = arg;
       } else if (command === "ingest") {
         paths.push(arg);
+      } else if (command === "run" && runCommand === undefined) {
+        // Tolerate `mr run <cmd> ...` without the `--` separator.
+        runCommand = argv.slice(i).join(" ");
+        break;
       }
     }
   }
-  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, emitAgent, proxyPort, proxyUpstream, help };
+  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, emitAgent, proxyPort, proxyUpstream, runCommand, runTests, runModel, help };
 }
 
 function usage(): string {
@@ -190,6 +223,7 @@ function usage(): string {
     "  ingest <log...> [options]         Normalise agent session logs into receipts",
     "  emit [--agent <name>]             Normalise JSON payloads from stdin into receipts",
     "  proxy [--port <n>] [options]      Local OpenAI-compatible recording proxy",
+    "  run -- <cmd> [options]            Run a command and stamp an outcome receipt",
     "",
     "Options:",
     "  --table <path>                    Pricing table (default: .modelreceipt/providers.json, else bundled)",
@@ -201,10 +235,12 @@ function usage(): string {
     "  --agent <name>                    Agent name for `emit` receipts (default: mr-emit)",
     "  --port <n>                        Listen port for `proxy` (default: 8787)",
     "  --upstream <url>                  Upstream base URL for `proxy` (default: https://api.openai.com)",
+    "  --tests <cmd>                     Test command for `run`, executed after the main command",
+    "  --model <id>                      Model id for `run` receipts (default: unmodelled)",
     "  --version, -v                     Print package identity",
     "  --help, -h                        Print this help",
     "",
-    "More commands (run, bench, report, doctor) land in later steps.",
+    "More commands (bench, report, doctor) land in later steps.",
   ].join("\n");
 }
 
@@ -519,6 +555,56 @@ async function runProxy(parsed: ParsedArgs): Promise<number> {
   return 0;
 }
 
+async function runRun(parsed: ParsedArgs): Promise<number> {
+  if (parsed.runCommand === undefined || parsed.runCommand.trim() === "") {
+    console.error("mr run: missing command. Try: mr run -- <cmd> [--tests <cmd>] [--model <id>]");
+    return 1;
+  }
+
+  let table: PricingTable;
+  try {
+    table = await resolveTable(parsed.tablePath);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+
+  const result = await captureOutcome(parsed.runCommand, {
+    ...(parsed.runTests !== undefined ? { testsCommand: parsed.runTests } : {}),
+    ...(parsed.runModel !== undefined ? { model: parsed.runModel } : {}),
+    pricingTable: table,
+  });
+
+  const { outcome, diffBefore, diffAfter, gitSha, tests } = result;
+
+  // Human-readable summary of what was captured.
+  console.log(`mr run: ${parsed.runCommand}`);
+  console.log(`  run_id:  ${result.draft.run_id}`);
+  console.log(`  status:  ${outcome.status} (exit ${outcome.exit_code === null ? "n/a" : outcome.exit_code}) in ${outcome.wall_time_ms} ms`);
+  const fmtDiff = (d: typeof diffAfter): string =>
+    d === null ? "not captured" : `${d.files} file(s), +${d.insertions}/-${d.deletions}`;
+  console.log(`  git:     ${gitSha ?? "no repo"}  before: ${fmtDiff(diffBefore)}  after: ${fmtDiff(diffAfter)}`);
+  if (tests !== null) {
+    if (tests.summary !== null) {
+      console.log(`  tests:   ${tests.summary.passed} passed, ${tests.summary.failed} failed of ${tests.summary.total} (exit ${tests.result.exitCode === null ? "n/a" : tests.result.exitCode})`);
+    } else {
+      console.log(`  tests:   ran \`${parsed.runTests}\`, exit ${tests.result.exitCode === null ? "n/a" : tests.result.exitCode} (no counts parsed)`);
+    }
+  }
+
+  try {
+    await appendReceipts(parsed.ledgerPath, [result.draft]);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+  console.log(`  receipt: appended to ${parsed.ledgerPath} (cost $${result.draft.cost_usd}, table ${result.draft.price_table_version})`);
+
+  // Propagate the wrapped command's exit code; a failing run is a captured
+  // outcome, but the shell should still see the failure.
+  return outcome.exit_code ?? 1;
+}
+
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
 
@@ -559,6 +645,8 @@ async function main(): Promise<number> {
       return runEmit(parsed);
     case "proxy":
       return runProxy(parsed);
+    case "run":
+      return runRun(parsed);
     default:
       console.error(`mr: unknown command "${parsed.command}" (commands land in later steps)`);
       return 1;
