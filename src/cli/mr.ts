@@ -32,16 +32,28 @@ import type { PricingTable } from "../core/pricing.js";
 import { emitFromText, EmitError } from "../core/emit.js";
 import { startProxy } from "../core/proxy.js";
 import { captureOutcome } from "../core/run.js";
+import { CostEngineError, formatUsd } from "../core/cost.js";
 import {
   DEFAULT_IDLE_GAP_MS,
   explainLedger,
   formatExplanations,
 } from "../core/explain.js";
+import {
+  BudgetConfigError,
+  DEFAULT_BUDGET_CONFIG,
+  checkBudget,
+  estimateRunCost,
+  formatBudgetDecision,
+  parseBudgetConfig,
+  stringifyBudgetConfig,
+} from "../core/budget.js";
+import type { BudgetConfig } from "../core/budget.js";
 import { ADAPTERS, detectAdapter } from "../adapters/index.js";
 import type { ReceiptDraft } from "../adapters/index.js";
 
 const DEFAULT_LEDGER = ".modelreceipt/receipts.jsonl";
 const DEFAULT_TABLE = ".modelreceipt/providers.json";
+const DEFAULT_BUDGET_CONFIG_PATH = ".modelreceipt/budget.json";
 
 interface ParsedArgs {
   command: string | undefined;
@@ -74,6 +86,30 @@ interface ParsedArgs {
   runModel: string | undefined;
   /** For `mr why`: idle-gap threshold in ms for the cache-rewrite heuristic. */
   idleGapMs: number;
+  /** For `mr cap`: explicit budget-config path. */
+  configPath: string | undefined;
+  /** For `mr cap --check`: projected cost of the incoming run in USD. */
+  capProjected: number;
+  /** For `mr cap --check`: run_id of the current run (per-run cap scope). */
+  capRunId: string | undefined;
+  /** For `mr cap --check`: session prefix (per-session cap scope). */
+  capSession: string | undefined;
+  /** For `mr cap --check`: model id priced into the projection. */
+  capModel: string | undefined;
+  /** For `mr cap --check`: provider override for the projection. */
+  capProvider: string | undefined;
+  /** For `mr cap --check`: planned fresh input tokens. */
+  capFreshInput: number | undefined;
+  /** For `mr cap --check`: planned output tokens. */
+  capOutput: number | undefined;
+  /** For `mr cap --check`: planned cache-read tokens. */
+  capCacheRead: number | undefined;
+  /** For `mr cap --check`: planned cache-write tokens. */
+  capCacheWrite: number | undefined;
+  /** For `mr cap --check`: planned reasoning tokens. */
+  capReasoning: number | undefined;
+  /** For `mr cap --check`: print the estimate only, never write. */
+  capEstimateOnly: boolean;
   help: boolean;
 }
 
@@ -97,6 +133,18 @@ export function parseArgs(argv: string[]): ParsedArgs {
   let runTests: string | undefined;
   let runModel: string | undefined;
   let idleGapMs = DEFAULT_IDLE_GAP_MS;
+  let configPath: string | undefined;
+  let capProjected: number | undefined;
+  let capRunId: string | undefined;
+  let capSession: string | undefined;
+  let capModel: string | undefined;
+  let capProvider: string | undefined;
+  let capFreshInput: number | undefined;
+  let capOutput: number | undefined;
+  let capCacheRead: number | undefined;
+  let capCacheWrite: number | undefined;
+  let capReasoning: number | undefined;
+  let capEstimateOnly = false;
 
   const takeValue = (flag: string, i: number): { value: string; next: number } => {
     const value = argv[i + 1];
@@ -211,6 +259,122 @@ export function parseArgs(argv: string[]): ParsedArgs {
         throw new Error("mr: --idle-gap requires a non-negative number of milliseconds");
       }
       idleGapMs = n;
+    } else if (arg === "--config") {
+      const { value, next } = takeValue("--config", i);
+      configPath = value;
+      i = next;
+    } else if (arg.startsWith("--config=")) {
+      configPath = arg.slice("--config=".length);
+    } else if (arg === "--projected") {
+      const { value, next } = takeValue("--projected", i);
+      const n = Number(value);
+      if (!Number.isFinite(n) || n < 0) {
+        throw new Error("mr: --projected requires a non-negative number of USD");
+      }
+      capProjected = n;
+      i = next;
+    } else if (arg.startsWith("--projected=")) {
+      const n = Number(arg.slice("--projected=".length));
+      if (!Number.isFinite(n) || n < 0) {
+        throw new Error("mr: --projected requires a non-negative number of USD");
+      }
+      capProjected = n;
+    } else if (arg === "--run-id") {
+      const { value, next } = takeValue("--run-id", i);
+      capRunId = value;
+      i = next;
+    } else if (arg.startsWith("--run-id=")) {
+      capRunId = arg.slice("--run-id=".length);
+    } else if (arg === "--session") {
+      const { value, next } = takeValue("--session", i);
+      capSession = value;
+      i = next;
+    } else if (arg.startsWith("--session=")) {
+      capSession = arg.slice("--session=".length);
+    } else if (arg === "--cap-model") {
+      const { value, next } = takeValue("--cap-model", i);
+      capModel = value;
+      i = next;
+    } else if (arg.startsWith("--cap-model=")) {
+      capModel = arg.slice("--cap-model=".length);
+    } else if (arg === "--cap-provider") {
+      const { value, next } = takeValue("--cap-provider", i);
+      capProvider = value;
+      i = next;
+    } else if (arg.startsWith("--cap-provider=")) {
+      capProvider = arg.slice("--cap-provider=".length);
+    } else if (arg === "--fresh-input") {
+      const { value, next } = takeValue("--fresh-input", i);
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error("mr: --fresh-input requires a non-negative integer");
+      }
+      capFreshInput = n;
+      i = next;
+    } else if (arg.startsWith("--fresh-input=")) {
+      const n = Number(arg.slice("--fresh-input=".length));
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error("mr: --fresh-input requires a non-negative integer");
+      }
+      capFreshInput = n;
+    } else if (arg === "--output-tokens") {
+      const { value, next } = takeValue("--output-tokens", i);
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error("mr: --output-tokens requires a non-negative integer");
+      }
+      capOutput = n;
+      i = next;
+    } else if (arg.startsWith("--output-tokens=")) {
+      const n = Number(arg.slice("--output-tokens=".length));
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error("mr: --output-tokens requires a non-negative integer");
+      }
+      capOutput = n;
+    } else if (arg === "--cache-read") {
+      const { value, next } = takeValue("--cache-read", i);
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error("mr: --cache-read requires a non-negative integer");
+      }
+      capCacheRead = n;
+      i = next;
+    } else if (arg.startsWith("--cache-read=")) {
+      const n = Number(arg.slice("--cache-read=".length));
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error("mr: --cache-read requires a non-negative integer");
+      }
+      capCacheRead = n;
+    } else if (arg === "--cache-write") {
+      const { value, next } = takeValue("--cache-write", i);
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error("mr: --cache-write requires a non-negative integer");
+      }
+      capCacheWrite = n;
+      i = next;
+    } else if (arg.startsWith("--cache-write=")) {
+      const n = Number(arg.slice("--cache-write=".length));
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error("mr: --cache-write requires a non-negative integer");
+      }
+      capCacheWrite = n;
+    } else if (arg === "--reasoning-tokens") {
+      const { value, next } = takeValue("--reasoning-tokens", i);
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error("mr: --reasoning-tokens requires a non-negative integer");
+      }
+      capReasoning = n;
+      i = next;
+    } else if (arg.startsWith("--reasoning-tokens=")) {
+      const n = Number(arg.slice("--reasoning-tokens=".length));
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error("mr: --reasoning-tokens requires a non-negative integer");
+      }
+      capReasoning = n;
+    } else if (arg === "--estimate-only") {
+      capEstimateOnly = true;
     } else if (arg === "--") {
       // Everything after `--` is the wrapped command for `mr run`.
       const rest = argv.slice(i + 1).filter((a) => a !== undefined);
@@ -221,7 +385,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
     } else if (!arg.startsWith("-")) {
       if (command === undefined) {
         command = arg;
-      } else if (command === "price" && subcommand === undefined) {
+      } else if ((command === "price" || command === "cap") && subcommand === undefined) {
         subcommand = arg;
       } else if (command === "ingest") {
         paths.push(arg);
@@ -232,7 +396,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
       }
     }
   }
-  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, emitAgent, proxyPort, proxyUpstream, runCommand, runTests, runModel, idleGapMs, help };
+  return { command, subcommand, ledgerPath, tablePath, provider, staleDays, now, paths, adapter, dryRun, emitAgent, proxyPort, proxyUpstream, runCommand, runTests, runModel, idleGapMs, configPath, capProjected, capRunId, capSession, capModel, capProvider, capFreshInput, capOutput, capCacheRead, capCacheWrite, capReasoning, capEstimateOnly, help } as ParsedArgs;
 }
 
 function usage(): string {
@@ -248,6 +412,7 @@ function usage(): string {
     "  proxy [--port <n>] [options]      Local OpenAI-compatible recording proxy",
     "  run -- <cmd> [options]            Run a command and stamp an outcome receipt",
     "  why [--ledger <path>]             Explain 'why it cost this' per receipt",
+    "  cap [--check] [options]           Show/set budget caps; --check pre-flights a run",
     "",
     "Options:",
     "  --table <path>                    Pricing table (default: .modelreceipt/providers.json, else bundled)",
@@ -262,6 +427,19 @@ function usage(): string {
     "  --tests <cmd>                     Test command for `run`, executed after the main command",
     "  --model <id>                      Model id for `run` receipts (default: unmodelled)",
     "  --idle-gap <ms>                   Idle-gap threshold for `why` cache-rewrite heuristic (default: 300000)",
+    "  --config <path>                   Budget config for `cap` (default: .modelreceipt/budget.json)",
+    "  --check                           Pre-flight a run against the caps (mr cap --check)",
+    "  --projected <usd>                 Projected cost of the incoming run (mr cap --check)",
+    "  --run-id <id>                     run_id scope for the per-run cap (mr cap --check)",
+    "  --session <prefix>                run_id prefix scope for the per-session cap (mr cap --check)",
+    "  --cap-model <id>                  Model priced into the projection (mr cap --check)",
+    "  --cap-provider <p>                Provider override for the projection (mr cap --check)",
+    "  --fresh-input <n>                 Planned fresh input tokens (mr cap --check)",
+    "  --output-tokens <n>               Planned output tokens (mr cap --check)",
+    "  --cache-read <n>                  Planned cache-read tokens (mr cap --check)",
+    "  --cache-write <n>                 Planned cache-write tokens (mr cap --check)",
+    "  --reasoning-tokens <n>            Planned reasoning tokens (mr cap --check)",
+    "  --estimate-only                   Print the estimate only; never write (mr cap --check)",
     "  --version, -v                     Print package identity",
     "  --help, -h                        Print this help",
     "",
@@ -630,6 +808,136 @@ async function runRun(parsed: ParsedArgs): Promise<number> {
   return outcome.exit_code ?? 1;
 }
 
+/** Loads the budget config: explicit --config path, else the default file, else defaults. */
+async function resolveBudgetConfig(configPath: string | undefined): Promise<{ config: BudgetConfig; path: string; exists: boolean }> {
+  const path = configPath ?? DEFAULT_BUDGET_CONFIG_PATH;
+  if (existsSync(path)) {
+    const text = await readFile(path, "utf8");
+    return { config: parseBudgetConfig(text), path, exists: true };
+  }
+  if (configPath !== undefined) {
+    throw new Error(`mr cap: budget config not found at ${path}`);
+  }
+  return { config: DEFAULT_BUDGET_CONFIG, path, exists: false };
+}
+
+/** Reads valid ledger receipts, tolerating a missing ledger. */
+async function validReceipts(ledgerPath: string): Promise<Receipt[]> {
+  if (!existsSync(ledgerPath)) return [];
+  const lines = await readLedger(ledgerPath);
+  const receipts: Receipt[] = [];
+  for (const line of lines) {
+    if (line.status === "valid" && line.receipt !== undefined) receipts.push(line.receipt);
+  }
+  return receipts;
+}
+
+async function runCap(parsed: ParsedArgs): Promise<number> {
+  let resolved: { config: BudgetConfig; path: string; exists: boolean };
+  try {
+    resolved = await resolveBudgetConfig(parsed.configPath);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+  const { config, path, exists } = resolved;
+
+  // `mr cap` with no --check: show (or write) the config.
+  if (parsed.subcommand !== "check") {
+    if (!exists) {
+      // No config yet: write the default so the user has something to edit.
+      const { mkdir, writeFile } = await import("node:fs/promises");
+      const { dirname } = await import("node:path");
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, stringifyBudgetConfig(DEFAULT_BUDGET_CONFIG), "utf8");
+      console.log(`mr cap: no config at ${path}; wrote defaults (all caps uncapped)`);
+    }
+    console.log(`mr cap: ${path}`);
+    console.log(`  per-run:     ${config.per_run_usd === null ? "uncapped" : `$${config.per_run_usd}`}`);
+    console.log(`  per-session: ${config.per_session_usd === null ? "uncapped" : `$${config.per_session_usd}`}`);
+    console.log(`  per-project: ${config.per_project_usd === null ? "uncapped" : `$${config.per_project_usd}`}`);
+    if (config.notes !== null) console.log(`  notes:       ${config.notes}`);
+    return 0;
+  }
+
+  // `mr cap --check`: pre-flight a run against the caps.
+  let table: PricingTable;
+  try {
+    table = await resolveTable(parsed.tablePath);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+
+  // Projected cost: explicit --projected wins; otherwise estimate from the
+  // planned token split for --cap-model against the pricing table.
+  let projected = parsed.capProjected;
+  if (projected === undefined && parsed.capModel !== undefined) {
+    try {
+      const estimate = estimateRunCost(
+        table,
+        parsed.capModel,
+        {
+          ...(parsed.capFreshInput !== undefined ? { fresh_input: parsed.capFreshInput } : {}),
+          ...(parsed.capCacheRead !== undefined ? { cache_read_input: parsed.capCacheRead } : {}),
+          ...(parsed.capCacheWrite !== undefined ? { cache_write_input: parsed.capCacheWrite } : {}),
+          ...(parsed.capReasoning !== undefined ? { reasoning: parsed.capReasoning } : {}),
+          ...(parsed.capOutput !== undefined ? { output: parsed.capOutput } : {}),
+        },
+        {
+          ...(parsed.capProvider !== undefined ? { provider: parsed.capProvider } : {}),
+        },
+      );
+      projected = estimate.estimated_usd;
+      console.log(`mr cap: estimate for ${estimate.provider}/${estimate.model}: ${formatUsd(estimate.estimated_usd)} (table ${estimate.price_table_version})`);
+    } catch (err) {
+      if (err instanceof CostEngineError && err.code === "unknown_model") {
+        console.error(`mr cap: cannot estimate — ${err.message}`);
+        return 1;
+      }
+      console.error(err instanceof Error ? err.message : String(err));
+      return 1;
+    }
+  }
+  if (projected === undefined) projected = 0;
+
+  let receipts: Receipt[];
+  try {
+    receipts = await validReceipts(parsed.ledgerPath);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return 1;
+  }
+
+  const decision = checkBudget({
+    config,
+    receipts,
+    ...(parsed.capRunId !== undefined ? { runId: parsed.capRunId } : {}),
+    ...(parsed.capSession !== undefined ? { sessionPrefix: parsed.capSession } : {}),
+    projectedCostUsd: projected,
+    ...(parsed.capModel !== undefined ? { model: parsed.capModel } : {}),
+    ...(parsed.capProvider !== undefined ? { provider: parsed.capProvider } : {}),
+  });
+
+  console.log(`mr cap --check: ${path}${exists ? "" : " (defaults — no config file)"}`);
+  console.log(formatBudgetDecision(decision));
+
+  if (parsed.capEstimateOnly) {
+    return decision.allowed ? 0 : 2;
+  }
+
+  if (!decision.allowed && decision.evidence !== null) {
+    try {
+      await appendReceipts(parsed.ledgerPath, [decision.evidence]);
+      console.log(`  halt recorded: evidence receipt appended to ${parsed.ledgerPath}`);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      return 1;
+    }
+  }
+  return decision.allowed ? 0 : 2;
+}
+
 async function runWhy(parsed: ParsedArgs): Promise<number> {
   if (!existsSync(parsed.ledgerPath)) {
     console.error(`mr why: no ledger at ${parsed.ledgerPath} (nothing to explain yet)`);
@@ -709,6 +1017,8 @@ async function main(): Promise<number> {
       return runProxy(parsed);
     case "run":
       return runRun(parsed);
+    case "cap":
+      return runCap(parsed);
     case "why":
       return runWhy(parsed);
     default:

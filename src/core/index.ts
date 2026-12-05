@@ -175,6 +175,32 @@ export type {
   ExplainOptions,
 } from "./explain.js";
 
+export {
+  BUDGET_SCHEMA_VERSION,
+  DEFAULT_BUDGET_CONFIG,
+  BudgetConfigError,
+  checkBudget,
+  estimateRunCost,
+  formatBudgetDecision,
+  parseBudgetConfig,
+  providerForModel as budgetProviderForModel,
+  stringifyBudgetConfig,
+  sumSpend,
+  validateBudgetConfig,
+} from "./budget.js";
+
+export type {
+  BudgetCheckOptions,
+  BudgetConfig,
+  BudgetConfigDraft,
+  BudgetDecision,
+  CapBreach,
+  CapKind,
+  EstimateTokens,
+  RunEstimate,
+  SpendTotals,
+} from "./budget.js";
+
 export type {
   ProxyCallRecord,
   ProxyFetch,
