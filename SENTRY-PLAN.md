@@ -36,7 +36,7 @@ Core ships as a headless npm package `modelreceipt-core` (ledger, pricing, cost 
 - [x] 1. Scaffold the repo: `npm init -y`, tsconfig, vitest, src/core, src/adapters, src/cli, src/web, fixtures/; add `npm test` and `npm run build` scripts and make one placeholder test pass
 - [x] 2. Define the receipt schema (id, ts, run_id, agent, provider, requested_model, actual_model, token split, cost_usd, price_table_version, latency_ms, ttft_ms, retries, outcome, policy, prompt_hash, git_sha) with a hand-rolled validator and golden-fixture tests
 - [x] 3. Implement the append-only JSONL ledger with atomic write-temp-then-rename, schema-version stamping and an `mr verify` command that reports corrupt or out-of-schema lines
-- [ ] 4. Build the versioned local pricing table (providers.json with $/Mtok, cache read/write multipliers, effective dates) plus `mr price <model>` lookup and `mr price check` that flags stale or missing entries offline
+- [x] 4. Build the versioned local pricing table (providers.json with $/Mtok, cache read/write multipliers, effective dates) plus `mr price <model>` lookup and `mr price check` that flags stale or missing entries offline
 - [ ] 5. Implement the cost engine: fresh / cache-read / cache-write / reasoning / output split, currency rounding, price-table version stamping, and unit tests against published Anthropic and OpenAI pricing examples
 - [ ] 6. Write the Claude Code, Codex CLI and OpenCode session-log adapters that normalise existing logs into receipts, tested against committed fixture logs (`mr ingest --dry-run` prints counts)
 - [ ] 7. Add the Cursor hook and a generic `mr emit` stdin JSON API, then a local OpenAI-compatible proxy (`mr proxy --port 8787`) that records a receipt for every upstream call it forwards
